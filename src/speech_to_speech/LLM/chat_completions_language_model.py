@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
 from collections.abc import Iterator
 from typing import Any, cast
 
-from openai import AuthenticationError, Stream
+import numpy as np
+from openai import APIStatusError, AuthenticationError, Stream
 from openai.types.chat import (
     ChatCompletionChunk,
     ChatCompletionContentPartImageParam,
@@ -15,6 +17,7 @@ from openai.types.chat import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionToolChoiceOptionParam,
     ChatCompletionToolParam,
+    ChatCompletionUserMessageParam,
 )
 from openai.types.chat.chat_completion_content_part_image_param import ImageURL
 from openai.types.chat.chat_completion_named_tool_choice_param import Function as NamedToolChoiceFunction
@@ -25,20 +28,30 @@ from openai.types.responses import ResponseFunctionToolCall
 from openai.types.shared_params import FunctionDefinition
 
 from speech_to_speech.LLM.base_openai_compatible_language_model import (
-    WARMUP_MAX_RETRIES,
     AssistantMessage,
     BaseOpenAICompatibleHandler,
     ProviderEvent,
     ProviderResponseEnd,
+    ReasoningDelta,
     TextDelta,
     ToolCall,
     Usage,
 )
-from speech_to_speech.LLM.chat import Chat
+from speech_to_speech.LLM.chat import Chat, frame_system_message, merge_user_content
 from speech_to_speech.LLM.compaction_prompt import CompactGenerateFn
 from speech_to_speech.utils.utils import _generate_id
 
 logger = logging.getLogger(__name__)
+
+
+def _chat_reasoning_text(message: Any) -> str | None:
+    # Compatible providers use either name. Never interpret opaque objects or
+    # encrypted provider payloads as readable reasoning.
+    for name in ("reasoning_content", "reasoning"):
+        text = getattr(message, name, None)
+        if isinstance(text, str) and text:
+            return text
+    return None
 
 
 def _to_chat_tools(req_tools: Any) -> list[ChatCompletionToolParam] | None:
@@ -83,9 +96,20 @@ def _to_chat_tool_choice(tool_choice: Any) -> ChatCompletionToolChoiceOptionPara
     return cast("ChatCompletionToolChoiceOptionParam", tool_choice)
 
 
-def _build_chat_optional_kwargs(req_tools: Any, req_tool_choice: Any) -> dict[str, Any]:
-    """Build Chat Completions tool arguments from the Responses-style session config."""
+def _build_chat_optional_kwargs(
+    req_tools: Any,
+    req_tool_choice: Any,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Build Chat Completions tool arguments from the Responses-style session config.
+
+    A client-selected ``reasoning_effort`` replaces the startup ``extra_body``,
+    matching the precedence of ``_build_extra_body`` (effort wins over the
+    provider-specific ``enable_thinking`` flag).
+    """
     optional_kwargs: dict[str, Any] = {}
+    if reasoning_effort:
+        optional_kwargs["extra_body"] = {"reasoning_effort": reasoning_effort}
     chat_tools = _to_chat_tools(req_tools)
     if chat_tools is not None:
         optional_kwargs["tools"] = chat_tools
@@ -142,7 +166,7 @@ def _chat_messages(
     audio_content_type: str = "input_audio",
 ) -> list[dict[str, Any]]:
     """Serialise chat history, including media and tool messages, for Chat Completions."""
-    messages = chat.to_transformers_chat()
+    messages = chat.to_transformers_chat(allow_mid_history_system_role=True)
     for message in messages:
         for tool_call in message.get("tool_calls") or []:
             fn = tool_call.get("function")
@@ -158,6 +182,19 @@ def _chat_messages(
     return messages
 
 
+def _frame_chat_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    framed: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if index and message["role"] == "system":
+            message = {"role": "user", "content": frame_system_message(message["content"])}
+        if framed and framed[-1]["role"] == message["role"] == "user":
+            content = merge_user_content(framed[-1]["content"], message["content"], text_type="text")
+            framed[-1] = {**framed[-1], "content": content}
+        else:
+            framed.append(message)
+    return framed
+
+
 def _request_chat_completions(
     *,
     client: Any,
@@ -168,18 +205,49 @@ def _request_chat_completions(
     timeout: Any,
     optional_kwargs: dict[str, Any],
 ) -> Any:
-    """Issue a Chat Completions request with consistent streaming usage accounting."""
+    """Issue a Chat Completions request with consistent streaming usage accounting.
+
+    ``optional_kwargs`` may carry an ``extra_body`` that replaces the startup one
+    for this request (a client-selected reasoning effort).
+    """
     create_kwargs = dict(optional_kwargs)
+    extra_body = create_kwargs.pop("extra_body", extra_body)
     if stream:
         create_kwargs["stream_options"] = {"include_usage": True}
-    return client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        stream=stream,
-        extra_body=extra_body,
-        timeout=timeout,
-        **create_kwargs,
-    )
+
+    def create(payload: list[dict[str, Any]]) -> Any:
+        return client.chat.completions.create(
+            model=model_name, messages=payload, stream=stream, extra_body=extra_body, timeout=timeout, **create_kwargs
+        )
+
+    def retry_template_rejection(exc: APIStatusError) -> Any:
+        # MLX returns HTTP 404 with a plain string error body. The SDK only
+        # includes structured providers' error messages in its exception text.
+        detail = exc.body if isinstance(exc.body, str) else str(exc)
+        if (
+            exc.status_code not in (400, 404, 422, 500)
+            or "system message must be at the beginning" not in detail.lower()
+            or not any(m["role"] == "system" for m in messages[1:])
+        ):
+            raise exc
+        return create(_frame_chat_system_messages(messages))
+
+    # Only retry a rejected request. Once a stream opens, its errors belong to
+    # the caller: replaying a partially consumed response could repeat a tool call.
+    try:
+        response = create(messages)
+    except APIStatusError as exc:
+        return retry_template_rejection(exc)
+    if inspect.isawaitable(response):
+
+        async def open_stream() -> Any:
+            try:
+                return await response
+            except APIStatusError as exc:
+                return await retry_template_rejection(exc)
+
+        return open_stream()
+    return response
 
 
 def _tool_calls_from_accum(tool_accum: dict[int, dict[str, str]]) -> Iterator[ToolCall]:
@@ -205,7 +273,7 @@ def _chat_response_end(finish_reason: str) -> ProviderResponseEnd:
         return ProviderResponseEnd(status="incomplete", reason="max_output_tokens")
     if finish_reason == "content_filter":
         return ProviderResponseEnd(status="incomplete", reason="content_filter")
-    return ProviderResponseEnd()
+    return ProviderResponseEnd(finish_reason=finish_reason)
 
 
 def _iter_chat_stream_events(api_response: Stream[ChatCompletionChunk]) -> Iterator[ProviderEvent]:
@@ -247,6 +315,9 @@ def _iter_chat_stream_events(api_response: Stream[ChatCompletionChunk]) -> Itera
             ending = _chat_response_end(finish_reason)
             yield ending
         delta = chunk.choices[0].delta
+        reasoning = _chat_reasoning_text(delta)
+        if reasoning:
+            yield ReasoningDelta(text=reasoning)
         text_piece = delta.content or getattr(delta, "refusal", None)
         continuing_tool = bool(tool_accum)
         if continuing_tool:
@@ -281,6 +352,9 @@ def _iter_chat_response_events(api_response: Any) -> Iterator[ProviderEvent]:
     message = api_response.choices[0].message if api_response.choices else None
     if message is None:
         return
+    reasoning = _chat_reasoning_text(message)
+    if reasoning:
+        yield ReasoningDelta(text=reasoning)
     raw_content = message.content or getattr(message, "refusal", None)
     if raw_content:
         yield AssistantMessage(content=[AssistantContent(type="output_text", text=raw_content)])
@@ -313,21 +387,24 @@ class ChatCompletionsApiModelHandler(BaseOpenAICompatibleHandler):
             return
         logger.info(f"Warming up {self.__class__.__name__}")
         start = time.time()
+        user = ChatCompletionUserMessageParam(role="user", content="Hello")
+        if self.audio_input:
+            audio = self._audio_to_wav_base64(np.zeros(1600, dtype=np.float32), 16000)
+            user["content"] = [_to_chat_content_part({"type": "input_audio", "audio": audio}, self.audio_content_type)]
         try:
-            self.client.with_options(max_retries=WARMUP_MAX_RETRIES).chat.completions.create(
-                model=self.model_name,
-                messages=[
-                    {"role": "system", "content": "You are a helpful assistant"},
-                    {"role": "user", "content": "Hello"},
-                ],
-                extra_body=self._extra_body,
-                timeout=self.request_timeout,
+            self._send_warmup(
+                lambda client: client.chat.completions.create(
+                    model=self.model_name,
+                    messages=[
+                        {"role": "system", "content": "You are a helpful assistant"},
+                        user,
+                    ],
+                    extra_body=self._extra_body,
+                    timeout=self.request_timeout,
+                    max_completion_tokens=64,
+                )
             )
         except AuthenticationError as exc:
-            # A misconfigured S2S process may point its model URL at the Java
-            # Live-scoped API without enabling the AIVoiceAgent adapter. A
-            # permanent startup bearer is NOT the remedy: the adapter skips
-            # warmup and authenticates each H5 Live independently.
             body = exc.body if isinstance(exc.body, dict) else {}
             if body.get("code") == "INVALID_LIVE_TOKEN":
                 raise RuntimeError(
@@ -383,12 +460,17 @@ class ChatCompletionsApiModelHandler(BaseOpenAICompatibleHandler):
     def _serialize(self, active_chat: Chat) -> list[dict[str, Any]]:
         return self._chat_messages(active_chat, audio_content_type=self.audio_content_type)
 
-    def _build_optional_kwargs(self, req_tools: Any, req_tool_choice: Any) -> dict[str, Any]:
-        return _build_chat_optional_kwargs(req_tools, req_tool_choice)
+    def _build_optional_kwargs(
+        self,
+        req_tools: Any,
+        req_tool_choice: Any,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        return _build_chat_optional_kwargs(req_tools, req_tool_choice, reasoning_effort)
 
-    def _request(self, api_input: list[dict[str, Any]], optional_kwargs: dict[str, Any]) -> Any:
+    def _request(self, api_input: list[dict[str, Any]], optional_kwargs: dict[str, Any], *, client: Any = None) -> Any:
         return _request_chat_completions(
-            client=self.client,
+            client=client or self.client,
             model_name=self.model_name,
             messages=api_input,
             stream=self.stream,

@@ -94,3 +94,20 @@ export AIVOICEAGENT_SPEECH_TTS_PROVIDER=QWEN3_TTS
 For the dependency-free builtin normalizer omit extras. Publish the pronunciation dictionary in the Java management console and start a new Live. WS/WebRTC bind the immutable snapshot from Java's existing authenticated Live verification. No per-sentence Java requests. The frontend is off by default; remove the enable flag to retain the existing path. This integration is for the Java Chat Completions adapter; it does not alter partner-generated audio or guarantee Qwen phoneme control. Existing running sessions must be ended before restarting the S2S process.
 
 Integration provenance: voice-solution PR #17, commit `396cd564f0d016f14cdfdcc5606493a971e34bdc`; original reviewed S2S base `95aa89a60fb31d6a29487ba0c4fce7997eb40090`. The shared Python package is intentionally not copied into this public fork. The existing Java-bound test/patch baseline was tested previously; this commit verifies the six original blob hashes and applies the exact reviewed hunks. New full runtime tests have not been run on this environment.
+
+## Upstream synchronization candidate (2026-12-09)
+
+**Not a verified deployment version.** The fork's `main` contains the exact source tree of upstream `62560b1104ae551baf14718a95ae984261c4e916` (597 incoming commits). This candidate integrates that baseline with the existing project-specific Java dialogue/Live binding, demo greeting suppression, and in-process Chinese frontend. The first parent is the directly integrated `project/main` at `dc09cada431370c2bd7535f4176fc44d1c1e1aae`; the second is the fork's upstream synchronization commit `a6285e7be6d83e9f37fd1b0adb56decffefeb64f`. No history rewrite.
+
+Source merge resolves shared edits in demo tests, runtime configuration, Chat Completions warmup, unified streaming/non-streaming LLM consumption, and LM output processing. Preserve new async OpenAI request path and per-request tracing; inject Java Live credentials only into the configured Java LLM endpoint. Use upstream httpx2 for the Java verification adapter and its mock transport tests. Keep upstream cancel/hold gate and first-TTS measurements: only record actual synthesis input after frontend buffering (including final flush), not receipt of an LLM token. Public fork contains only integration glue, not the private normalization package.
+
+Before using this branch for deployment, use an isolated environment with the new upstream dependency set. Install the private speech frontend package as above, run the following model-free regressions and then run the complete upstream suite with the appropriate platform extras:
+
+```sh
+python -m pytest -q tests/test_aivoiceagent_binding.py tests/openai_realtime/test_aivoiceagent_warmup.py tests/test_lm_output_processor.py tests/test_aivoiceagent_speech_frontend.py
+python -m pytest -q tests/openai_realtime/test_websocket_router.py tests/openai_realtime/test_webrtc.py tests/test_chat_completions_backend.py tests/test_llm_stream_connection_reuse.py
+npm ci --prefix demo --no-audit --no-fund
+npm --prefix demo run test:agents:adapter
+````
+
+Also verify the enabled and disabled plugin in real Java WebSocket and WebRTC Live sessions, exact QA and original subtitle preservation, split hotline digits, interruption/reply isolation, pool capacity, warmup, and Qwen/MLX on Mac. The current editing environment cannot clone GitHub or fetch the dependency set, so these tests were **not executed**. This branch is a source-merge candidate only; `project/main` remains at its previous upstream baseline with the directly integrated plugin pending regression. Do not replace the existing working Mac runtime in place.

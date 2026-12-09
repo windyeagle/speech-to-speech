@@ -60,6 +60,12 @@ def builder(monkeypatch):
 
 
 def test_named_pools_are_independent_and_explicitly_started(config, builder, monkeypatch):
+    config.pipelines["primary"].options.update(
+        stt_supported_languages=[" EN ", "Spanish"],
+        tts_supported_languages=["en"],
+        stt_auto_language_supported=True,
+        tts_auto_language_supported=False,
+    )
     original = copy.deepcopy(config)
     monkeypatch.setattr(signal, "signal", lambda *args: pytest.fail("library installs signals"))
     result = runtime.build_configured_runtime(config, Event())
@@ -69,6 +75,11 @@ def test_named_pools_are_independent_and_explicitly_started(config, builder, mon
     assert builder[0]["stop_event"] is builder[1]["stop_event"]
     assert builder[0]["stop_event"] is not builder[2]["stop_event"]
     assert builder[0]["llm_backend"].config is not builder[1]["llm_backend"].config
+    assert builder[0]["module_kwargs"].stt_supported_languages == ["en", "es"]
+    assert builder[0]["module_kwargs"].tts_supported_languages == ["en"]
+    assert builder[0]["module_kwargs"].stt_auto_language_supported is True
+    assert builder[0]["module_kwargs"].tts_auto_language_supported is False
+    assert builder[2]["module_kwargs"].stt_supported_languages is None
     builder[0]["llm_backend"].config["gen_kwargs"]["changed"] = True
     assert "changed" not in builder[1]["llm_backend"].config["gen_kwargs"]
     assert config == original
@@ -194,6 +205,7 @@ def test_local_uses_one_client_and_preserves_explicit_settings(config, builder, 
         config.sources[("runtime", "client", key)] = "file"
     result = runtime.build_configured_server(config, Event(), local=True)
     assert result.server.host == "127.0.0.1"
+    assert result.server.warm_auto_language_detector is False
     assert len(result.pools["primary"]) == 2
     assert result.client.config.url == "ws://127.0.0.1:12345/v1/realtime"
     assert result.client.config.playback_buffer_ms == 0
@@ -201,6 +213,23 @@ def test_local_uses_one_client_and_preserves_explicit_settings(config, builder, 
     assert result.client.config.model == "custom"
     assert result.client.config.input_device == 0
     result.stop()
+
+
+@pytest.mark.parametrize(
+    "settings,conversation_only",
+    [
+        ("{}", True),
+        ("{verbose: true}", False),
+        ("{print_json: true}", False),
+        ("{verbose: true, print_json: true}", False),
+    ],
+)
+def test_configured_client_defaults_to_clean_output_and_accepts_diagnostics(tmp_path, settings, conversation_only):
+    path = tmp_path / "conversation.yaml"
+    path.write_text(BASE + f"runtime:\n  client: {settings}\n")
+    config = resolve_config(load_config(path), names=["primary"], include_client=True, environ={})
+    assert runtime.build_configured_client(config, local=True).conversation_only is conversation_only
+    assert runtime.build_configured_client(config).conversation_only is conversation_only
 
 
 @pytest.mark.parametrize("field,value", [("host", "0.0.0.0"), ("url", "ws://example.test/realtime")])
@@ -230,6 +259,13 @@ def test_client_log_conflict_and_single_explicit_choice(config):
     config.sources[("runtime", "client", "log_transcripts")] = "file"
     with pytest.raises(ConfigurationError):
         runtime.build_configured_client(config)
+
+
+def test_client_turn_detection_settings_come_from_yaml(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(BASE + "runtime:\n  client: {vad_threshold: 0.8, interrupt_response: false}\n")
+    client = runtime.build_configured_client(resolve_config(load_config(path), client_only=True, environ={}))
+    assert (client.vad_threshold, client.interrupt_response) == (0.8, False)
 
 
 def test_local_buffer_default_and_talk_defaults(config):
@@ -316,6 +352,7 @@ def test_cleanup_error_does_not_stop_reverse_cleanup(config, monkeypatch):
 def test_listener_failure_stops_workers_and_wait_reports_error(config, builder, monkeypatch):
     config.pipelines = {"primary": config.pipelines["primary"]}
     result = runtime.build_configured_server(config, Event())
+    assert result.server.warm_auto_language_detector is True
     handlers = [u.handlers[0] for u in result.pools["primary"]]
     monkeypatch.setattr(result.server, "run", lambda: (_ for _ in ()).throw(RuntimeError("SECRET_LISTENER")))
     try:
@@ -631,3 +668,15 @@ def test_later_replica_failure_cleans_completed_viseme_handlers(config, viseme_c
     assert len(visemes) == 2
     assert cleaned == list(reversed(visemes))
     assert all(viseme.stop_event.is_set() and viseme._pending == [] for viseme in visemes)
+
+
+@pytest.mark.parametrize("command", ["local", "talk", "serve"])
+@pytest.mark.parametrize("settings", [{}, {"verbose": True}, {"print_json": True}])
+def test_configured_display_policy_wraps_startup(config, monkeypatch, command, settings):
+    from speech_to_speech.pipeline.console import console
+
+    config.client.update(settings)
+    observed = []
+    monkeypatch.setattr(runtime, "_run_configured_command", lambda *_: observed.append(console.quiet))
+    runtime.run_configured_command(command, config)
+    assert observed == [command != "serve" and not settings]

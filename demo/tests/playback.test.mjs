@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
@@ -211,59 +212,42 @@ test("a chunk crossing beyond the threshold is released whole", () => {
   assert.deepEqual(f.released(), [...Array(1000).fill(-0.5), ...Array(2000).fill(1)]);
 });
 
-test("disconnect discards pending audio even before the UI closes the client", async () => {
-  class Transport {
-    listeners = new Map();
-    on(name, callback) { this.listeners.set(name, callback); }
-  }
-  class Session {
-    on() {}
+async function connectedPlayback(t) {
+  class Session extends EventEmitter {
     async connect() {}
     close() {}
   }
   globalThis.OpenAIAgentsRealtime = {
-    OpenAIRealtimeWebSocket: Transport,
-    RealtimeSession: Session,
-    RealtimeAgent: class {},
+    OpenAIRealtimeWebSocket: EventEmitter, RealtimeSession: Session, RealtimeAgent: class {},
   };
+  t.after(() => { delete globalThis.OpenAIAgentsRealtime; });
   const f = fixture();
   f.client.options.micStream = { getAudioTracks: () => [{}] };
   f.client._setupAudio = async () => {};
   await f.client.connect();
+  t.after(() => f.client.close());
+  return f;
+}
+
+test("disconnect discards pending audio even before the UI closes the client", async (t) => {
+  const f = await connectedPlayback(t);
   f.start("a");
   f.audio("a", 100);
-  f.client._transport.listeners.get("connection_change")("disconnected");
+  f.client._transport.emit("connection_change", "disconnected");
   f.start("b");
   f.audio("b", 2400);
   f.done("a");
   assert.equal(f.released().length, 0);
   assert.ok(f.output.render(128).every((v) => v === 0));
-  await f.client.close();
-  delete globalThis.OpenAIAgentsRealtime;
 });
 
-test("SDK interruption signal drops pending audio", async () => {
-  const listeners = new Map();
-  globalThis.OpenAIAgentsRealtime = {
-    OpenAIRealtimeWebSocket: class { on() {} },
-    RealtimeSession: class {
-      on(name, callback) { listeners.set(name, callback); }
-      async connect() {}
-      close() {}
-    },
-    RealtimeAgent: class {},
-  };
-  const f = fixture();
-  f.client.options.micStream = { getAudioTracks: () => [{}] };
-  f.client._setupAudio = async () => {};
-  await f.client.connect();
+test("SDK interruption signal drops pending audio", async (t) => {
+  const f = await connectedPlayback(t);
   f.start("a");
-  listeners.get("audio")({ data: new ArrayBuffer(200), responseId: "a" });
-  listeners.get("audio_interrupted")();
+  f.client._session.emit("audio", { data: new ArrayBuffer(200), responseId: "a" });
+  f.client._session.emit("audio_interrupted");
   f.done("a");
   assert.equal(f.released().length, 0);
-  await f.client.close();
-  delete globalThis.OpenAIAgentsRealtime;
 });
 
 test("settings persist the reserve, normalize invalid values, and hide it for WebRTC", () => {
@@ -281,12 +265,23 @@ test("settings persist the reserve, normalize invalid values, and hide it for We
     allowDirect: true, pinnedUrl: "http://server", rtcAvailable: true,
     transportField: field(), inputTransport: field(), transportHint: field(), gateField: field(),
     playbackBufferField: field(), inputPlaybackBuffer: field(), inputLbUrl: field(),
+    inputLanguage: { value: "auto" },
     inputVoice: field(), inputInstructions: field(), inputNoiseGate: { value: "-50" },
+    inputLocalVad: field(),
+    inputShowReasoning: { checked: false },
     inputAudioInput: field(), inputAudioOutput: field(),
   });
   vm.runInContext(`${prefix}\n${functions}\nglobalThis.api = {loadSettings, saveSettings, readSettingsFromForm, syncTransportUi};`, context);
   const { api } = context;
   assert.equal(api.loadSettings().playbackBufferMs, DEFAULT_PLAYBACK_BUFFER_MS);
+  assert.equal(api.loadSettings().localVad, true);
+  context.settings = api.loadSettings();
+  context.inputLocalVad.value = "off";
+  api.saveSettings(api.readSettingsFromForm());
+  assert.equal(api.loadSettings().localVad, false);
+  context.inputLocalVad.value = "on";
+  api.saveSettings(api.readSettingsFromForm());
+  assert.equal(api.loadSettings().localVad, true);
   for (const raw of ["", "bad", "NaN", "Infinity", "-1", "   "]) {
     stored.set("s2s.ws.playbackBufferMs", raw);
     assert.equal(api.loadSettings().playbackBufferMs, DEFAULT_PLAYBACK_BUFFER_MS);

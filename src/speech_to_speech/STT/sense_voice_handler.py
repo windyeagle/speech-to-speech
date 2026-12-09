@@ -6,14 +6,13 @@ from typing import Any, Iterator
 
 import numpy as np
 import torch
-from rich.console import Console
 
+from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.messages import PartialTranscription, Transcription
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
 logger = logging.getLogger(__name__)
-console = Console()
 
 
 class SenseVoiceSTTHandler(BaseSTTHandler):
@@ -69,11 +68,7 @@ class SenseVoiceSTTHandler(BaseSTTHandler):
         console.print(f"[yellow]USER: {pred_text}")
 
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=pred_text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, pred_text)
             return
 
         self._record_final_stt(vad_audio, perf_counter() - started_at_s)

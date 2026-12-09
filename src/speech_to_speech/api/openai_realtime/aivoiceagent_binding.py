@@ -13,7 +13,7 @@ import logging
 import os
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2 as httpx
 
 TOKEN_QUERY_KEY = "aivoiceagent_token"
 

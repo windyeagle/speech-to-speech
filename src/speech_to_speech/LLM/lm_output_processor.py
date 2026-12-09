@@ -16,6 +16,7 @@ from uuid import uuid4
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.pipeline import language_detection
+from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantResponseDoneEvent,
@@ -27,6 +28,7 @@ from speech_to_speech.pipeline.events import (
 )
 from speech_to_speech.pipeline.handler_types import LLMOut, TTSIn
 from speech_to_speech.pipeline.messages import (
+    AssistantReasoningPart,
     AssistantTextPart,
     AssistantToolCallPart,
     EndOfResponse,
@@ -55,10 +57,12 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
         speculative_turns: SpeculativeTurnTracker | None = None,
         text_output_queue: Queue[PipelineEvent] | None = None,
         detect_llm_output_language: bool = False,
+        cancel_scope: CancelScope | None = None,
     ) -> None:
         self.speculative_turns = speculative_turns
         self.text_output_queue = text_output_queue
         self.detect_llm_output_language = detect_llm_output_language
+        self.cancel_scope = cancel_scope
         self._language_detector = language_detection.warm_language_detector() if detect_llm_output_language else None
         self._response_key: str | None = None
         self._tool_call_ids: list[str] = []
@@ -69,6 +73,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
         self._response_tts_language: str | None = None
         self._response_language_resolved = False
         self._assistant_language_probe = ""
+        self._forwarded_audio_tts = False
         self._aivoiceagent_speech_buffer = None
 
     def _start_response(self, response_key: str | None) -> str:
@@ -90,6 +95,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
         self._response_tts_language = None
         self._response_language_resolved = False
         self._assistant_language_probe = ""
+        self._forwarded_audio_tts = False
 
     def _aivoiceagent_tts_inputs(self, tts_input: TTSInput) -> Iterator[TTSInput]:
         binding = getattr(tts_input.runtime_config, "aivoiceagent_speech_frontend", None)
@@ -100,6 +106,24 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             yield tts_input
         else:
             yield from self._aivoiceagent_speech_buffer.feed(tts_input)
+
+    def _record_forwarded_tts(self, tts_input: TTSInput) -> TTSInput:
+        # The frontend may buffer raw LLM deltas. Count first TTS only when
+        # a real synthesis input is released, including the final flush.
+        self._forwarded_audio_tts = True
+        store = getattr(self, "turn_latency_store", None)
+        tracker = store.get_response(tts_input.response_key) if store is not None else None
+        transaction = tts_input.prefetch_transaction
+        if (
+            tracker is not None
+            and (transaction is None or not transaction.discarded)
+            and (
+                self.speculative_turns is None
+                or self.speculative_turns.is_latest(tts_input.turn_id, tts_input.turn_revision)
+            )
+        ):
+            tracker.record_llm_first_tts()
+        return tts_input
 
     def _observe_assistant_language(self, text: str) -> None:
         if self._detected_assistant_language is not None:
@@ -141,10 +165,37 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             )
         )
 
-    def _turn_output_allowed(self, turn_id: str | None, turn_revision: int | None) -> bool:
+    def _is_cancelled(self, cancel_generation: int | None) -> bool:
+        stop_event = getattr(self, "stop_event", None)
+        cancel_scope = getattr(self, "cancel_scope", None)
+        return bool(
+            (stop_event is not None and stop_event.is_set())
+            or (cancel_generation is not None and cancel_scope is not None and cancel_scope.is_stale(cancel_generation))
+        )
+
+    def _turn_output_allowed(
+        self,
+        turn_id: str | None,
+        turn_revision: int | None,
+        *,
+        hold_for_grace: bool = True,
+        observe_wait: bool = True,
+        cancel_generation: int | None = None,
+    ) -> bool:
+        if self._is_cancelled(cancel_generation):
+            return False
         if self.speculative_turns is None:
             return True
-        return self.speculative_turns.wait_for_gate(turn_id, turn_revision)
+        has_abort = getattr(self, "stop_event", None) is not None or (
+            cancel_generation is not None and getattr(self, "cancel_scope", None) is not None
+        )
+        return self.speculative_turns.wait_for_gate(
+            turn_id,
+            turn_revision,
+            hold_for_grace=hold_for_grace,
+            observe_wait=observe_wait,
+            should_abort=(lambda: self._is_cancelled(cancel_generation)) if has_abort else None,
+        )
 
     def process(self, lm_output: LLMOut) -> Iterator[TTSIn | PipelineEvent]:
         """
@@ -176,14 +227,20 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             if not self._turn_output_allowed(
                 lm_output.turn_id,
                 lm_output.turn_revision,
+                observe_wait=not self._forwarded_audio_tts,
+                cancel_generation=lm_output.cancel_generation,
             ):
                 logger.debug(
                     "Dropping stale end-of-response for turn=%s rev=%s",
                     lm_output.turn_id,
                     lm_output.turn_revision,
                 )
+                stop_event = getattr(self, "stop_event", None)
+                stopped = stop_event is not None and stop_event.is_set()
                 self._notify_generation_done(lm_output, response_key, succeeded=False)
                 self._reset_response(response_key)
+                if stopped:
+                    return
                 if response_key is not None:
                     # Bypass downstream speculative gates with a lifecycle-only
                     # terminal. The router uses its key to cancel an opened stale
@@ -193,12 +250,15 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                         response_key=response_key,
                         cleanup_only=True,
                     )
+                elif lm_output.cancel_generation is not None and self._is_cancelled(lm_output.cancel_generation):
+                    yield EndOfResponse(cancel_generation=lm_output.cancel_generation)
                 return
             if self._aivoiceagent_speech_buffer is not None:
-                scope = getattr(self, "cancel_scope", None)
-                current = scope is None or lm_output.cancel_generation is None or not scope.is_stale(lm_output.cancel_generation)
                 terminal = lm_output.model_copy(update={"response_key": response_key})
-                yield from self._aivoiceagent_speech_buffer.finish(terminal, current=current)
+                for normalized in self._aivoiceagent_speech_buffer.finish(
+                    terminal, current=not self._is_cancelled(lm_output.cancel_generation)
+                ):
+                    yield self._record_forwarded_tts(normalized)
             succeeded = lm_output.error is None and lm_output.status == "completed"
             self._notify_generation_done(lm_output, response_key, succeeded=succeeded)
             if succeeded and self._detected_assistant_language and self._tts_runtime_config is not None:
@@ -215,6 +275,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             else:
                 yield AssistantResponseDoneEvent(
                     history=lm_output.history,
+                    reasoning=lm_output.reasoning,
                     status=lm_output.status,
                     reason=lm_output.reason,
                     response_key=response_key,
@@ -236,9 +297,17 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             logger.warning("LMOutputProcessor received unexpected type: %s", type(lm_output))
             return
 
+        wants_audio = response_wants_audio(lm_output.response)
+        has_spoken_audio = wants_audio and any(
+            isinstance(part, AssistantTextPart) and bool(part.text.strip()) for part in lm_output.parts
+        )
+        # Let spoken audio batches flow straight to TTS during the reopen grace
+        # so synthesis overlaps the wait; TTS and the router hold commit/emission.
         if not self._turn_output_allowed(
             lm_output.turn_id,
             lm_output.turn_revision,
+            hold_for_grace=not has_spoken_audio,
+            cancel_generation=lm_output.cancel_generation,
         ):
             logger.debug("Dropping stale LLM chunk for turn=%s rev=%s", lm_output.turn_id, lm_output.turn_revision)
             return
@@ -250,7 +319,21 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
 
         response_key = self._start_response(lm_output.response_key)
 
+        reasoning = [part for part in lm_output.parts if isinstance(part, AssistantReasoningPart)]
         for part in lm_output.parts:
+            if isinstance(part, AssistantReasoningPart):
+                continue
+            if isinstance(part, AssistantToolCallPart) and has_spoken_audio:
+                # Tool calls must never leave the processor before the reopen grace settles.
+                if not self._turn_output_allowed(
+                    lm_output.turn_id,
+                    lm_output.turn_revision,
+                    cancel_generation=lm_output.cancel_generation,
+                ):
+                    logger.debug(
+                        "Dropping stale tool call chunk for turn=%s rev=%s", lm_output.turn_id, lm_output.turn_revision
+                    )
+                    return
             output_sequence = self._output_sequence
             self._output_sequence += 1
             if isinstance(part, AssistantToolCallPart) and part.tool.call_id not in self._tool_call_ids:
@@ -260,6 +343,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                         AssistantToolCallReadyEvent(
                             history=lm_output.history,
                             part=part,
+                            reasoning=reasoning,
                             output_sequence=output_sequence,
                             turn_id=lm_output.turn_id,
                             turn_revision=lm_output.turn_revision,
@@ -269,28 +353,24 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     )
             event = AssistantOutputEvent(
                 history=lm_output.history,
-                parts=[part],
+                parts=[*reasoning, part],
                 turn_id=lm_output.turn_id,
                 turn_revision=lm_output.turn_revision,
                 cancel_generation=lm_output.cancel_generation,
                 response_key=response_key,
                 output_sequence=output_sequence,
             )
+            reasoning = []
             yield event
             if (
                 not isinstance(part, AssistantTextPart)
                 or (not part.text.strip() and getattr(lm_output.runtime_config, "aivoiceagent_speech_frontend", None) is None)
-                or not response_wants_audio(lm_output.response)
+                or not wants_audio
             ):
                 continue
             logger.debug("Forwarding to TTS: %s", transcript_for_log(part.text))
             config = lm_output.runtime_config
-            if self.detect_llm_output_language or config is not None:
-                self._observe_assistant_language(part.text)
             self._tts_runtime_config = config
-            language_code = lm_output.language_code
-            if self.detect_llm_output_language:
-                language_code = self._detected_assistant_language
             if not self._response_language_resolved:
                 self._response_selected_language = (
                     lm_output.selected_language
@@ -299,7 +379,13 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     if config is not None
                     else None
                 )
-                selected = self._response_selected_language
+            selected = self._response_selected_language
+            if self.detect_llm_output_language or selected == "auto":
+                self._observe_assistant_language(part.text)
+            language_code = (
+                self._detected_assistant_language if self.detect_llm_output_language else lm_output.language_code
+            )
+            if not self._response_language_resolved:
                 if selected == "auto" or (selected is None and self.detect_llm_output_language):
                     self._response_tts_language = self._detected_assistant_language or (
                         config.last_assistant_language if config is not None else None
@@ -312,7 +398,6 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     detected = self._detected_assistant_language if self.detect_llm_output_language else None
                     self._response_tts_language = detected or selected
                 self._response_language_resolved = True
-            selected = self._response_selected_language
             tts_input = TTSInput(
                 text=part.text,
                 language_code=language_code,
@@ -330,7 +415,8 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                 response_key=response_key,
                 prefetch_transaction=lm_output.prefetch_transaction,
             )
-            yield from self._aivoiceagent_tts_inputs(tts_input)
+            for normalized in self._aivoiceagent_tts_inputs(tts_input):
+                yield self._record_forwarded_tts(normalized)
 
     def on_session_end(self) -> None:
         self._reset_response()

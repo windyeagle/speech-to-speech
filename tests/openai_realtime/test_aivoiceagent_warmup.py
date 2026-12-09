@@ -2,7 +2,7 @@
 
 from unittest.mock import MagicMock, patch, sentinel
 
-import httpx
+import httpx2 as httpx
 import pytest
 from openai import AuthenticationError
 
@@ -17,6 +17,8 @@ def _handler_without_setup(*, enabled: bool) -> ChatCompletionsApiModelHandler:
     handler.client = MagicMock()
     handler.model_name = "aivoiceagent"
     handler._extra_body = None
+    handler.stream = False
+    handler.audio_input = False
     handler.request_timeout = httpx.Timeout(5.0)
     return handler
 

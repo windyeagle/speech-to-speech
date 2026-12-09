@@ -6,15 +6,13 @@ from time import perf_counter
 from typing import Any, Iterator
 
 from faster_whisper import WhisperModel
-from rich.console import Console
 
+from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.messages import PartialTranscription, Transcription
 from speech_to_speech.pipeline.transcript_logging import transcript_for_log
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.utils.utils import validate_device
-
-console = Console()
 
 logger = logging.getLogger(__name__)
 
@@ -133,21 +131,11 @@ class FasterWhisperSTTHandler(BaseSTTHandler):
             console.print(f"[yellow]USER: {pred_text}")
 
             if vad_audio.mode == "progressive":
-                yield PartialTranscription(
-                    text=pred_text,
-                    turn_id=vad_audio.turn_id,
-                    turn_revision=vad_audio.turn_revision,
-                )
+                yield PartialTranscription.from_audio(vad_audio, pred_text)
                 return
 
             self._record_final_stt(vad_audio, perf_counter() - started_at_s)
-            yield Transcription(
-                text=pred_text,
-                language_code=self._resolve_language(info, request_language),
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-                speech_stopped_at_s=vad_audio.speech_end_at_s,
-            )
+            yield Transcription.from_audio(vad_audio, pred_text, self._resolve_language(info, request_language))
         else:
             logger.debug("no text detected. skipping...")
 

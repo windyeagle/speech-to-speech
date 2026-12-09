@@ -18,11 +18,12 @@ from time import perf_counter
 from typing import Any, Iterator, Optional
 
 import numpy as np
-from rich.console import Console
 from rich.text import Text
 
+from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.language_detection import (
+    PARAKEET_TDT_LANGUAGES,
     detect_language_from_text,
     warm_language_detector,
 )
@@ -34,36 +35,9 @@ from speech_to_speech.utils.mlx_lock import MLXLockContext
 from speech_to_speech.utils.utils import resolve_device
 
 logger = logging.getLogger(__name__)
-console = Console()
 
 # Parakeet TDT v3 supports 25 European languages
-SUPPORTED_LANGUAGES = [
-    "en",
-    "de",
-    "fr",
-    "es",
-    "it",
-    "pt",
-    "nl",
-    "pl",
-    "ru",
-    "uk",
-    "cs",
-    "sk",
-    "hu",
-    "ro",
-    "bg",
-    "hr",
-    "sl",
-    "sr",
-    "da",
-    "no",
-    "sv",
-    "fi",
-    "et",
-    "lv",
-    "lt",
-]
+SUPPORTED_LANGUAGES = list(PARAKEET_TDT_LANGUAGES)
 
 
 class ParakeetTDTSTTHandler(BaseSTTHandler):
@@ -84,7 +58,6 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         language: Optional[str] = None,
         gen_kwargs: dict[str, Any] = {},
         enable_live_transcription: bool = False,
-        live_transcription_update_interval: float = 0.5,
     ) -> None:
         """
         Initialize the Parakeet TDT model.
@@ -104,7 +77,6 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
             logger.warning("Parakeet does not accept a language constraint; ignoring configured language %r", language)
         self._language_detector = warm_language_detector(tuple(SUPPORTED_LANGUAGES))
         self.enable_live_transcription = enable_live_transcription
-        self.live_transcription_update_interval = live_transcription_update_interval
         self.compute_lock = Lock()
         self.sample_rate = 16000
 
@@ -139,7 +111,6 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
 
             self.streaming_handler = SmartProgressiveStreamingHandler(
                 self.model,
-                emission_interval=self.live_transcription_update_interval,
                 max_window_size=15.0,
                 sentence_buffer=2.0,
             )
@@ -239,7 +210,10 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
             lock_scope_start_s = perf_counter()
             try:
                 with bind_active_turn_latency_tracker(tracker):
-                    with self._compute_lock_context(handler_name="ParakeetSTT-Progressive", timeout=0.01) as acquired:
+                    # A busy lock only skips this progressive update, so a miss is not a warning.
+                    with self._compute_lock_context(
+                        handler_name="ParakeetSTT-Progressive", timeout=0.01, miss_log_level=logging.DEBUG
+                    ) as acquired:
                         if acquired:
                             try:
                                 inference_start_s = perf_counter()
@@ -258,11 +232,7 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
                                         len(progressive_text),
                                     )
                                 if progressive_text:
-                                    yield PartialTranscription(
-                                        text=progressive_text,
-                                        turn_id=vad_audio.turn_id,
-                                        turn_revision=vad_audio.turn_revision,
-                                    )
+                                    yield PartialTranscription.from_audio(vad_audio, progressive_text)
                                     return
                             except Exception as e:
                                 logger.debug(f"Progressive transcription failed: {e}")
@@ -295,7 +265,10 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
 
                 # Acquire lock with longer timeout for final transcription
                 lock_scope_start_s = perf_counter()
-                with self._compute_lock_context(handler_name="ParakeetSTT-Final", timeout=5.0) as acquired:
+                # A final ends the user's turn: a reply being synthesized lets it in between steps.
+                with self._compute_lock_context(
+                    handler_name="ParakeetSTT-Final", timeout=5.0, priority=True
+                ) as acquired:
                     lock_scope_s = perf_counter() - lock_scope_start_s
                     if not acquired:
                         logger.error("Failed to acquire compute lock for final transcription")
@@ -351,13 +324,7 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
                 self.processing_final = False
                 self._reset_live_transcription_state(clear_turn=True)
 
-        yield Transcription(
-            text=pred_text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, pred_text, language_code)
 
     @property
     def timing_log_level(self) -> int:
@@ -393,9 +360,13 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         return language
 
     @contextmanager
-    def _compute_lock_context(self, handler_name: str, timeout: float) -> Iterator[bool]:
+    def _compute_lock_context(
+        self, handler_name: str, timeout: float, miss_log_level: int = logging.WARNING, priority: bool = False
+    ) -> Iterator[bool]:
         if self.backend == "mlx":
-            with MLXLockContext(handler_name=handler_name, timeout=timeout) as acquired:
+            with MLXLockContext(
+                handler_name=handler_name, timeout=timeout, miss_log_level=miss_log_level, priority=priority
+            ) as acquired:
                 yield acquired
             return
 
@@ -410,7 +381,13 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
                 logger.debug("%s: compute lock acquired after %.3fs", handler_name, wait_s)
             hold_start_s = perf_counter()
         else:
-            logger.warning("%s: Failed to acquire compute lock after %.3fs (timeout=%s)", handler_name, wait_s, timeout)
+            logger.log(
+                miss_log_level,
+                "%s: Failed to acquire compute lock after %.3fs (timeout=%s)",
+                handler_name,
+                wait_s,
+                timeout,
+            )
         try:
             yield acquired
         finally:
@@ -446,6 +423,8 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         return progressive_text
 
     def _print_live_transcription(self, rich_text: Text, progressive_text: str) -> None:
+        if getattr(console, "quiet", False):
+            return
         is_terminal = bool(getattr(console, "is_terminal", False))
         if is_terminal:
             self._write_live_control("\r\x1b[2K")
@@ -471,6 +450,8 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         self._live_transcription_active = False
 
     def _write_live_control(self, sequence: str) -> None:
+        if getattr(console, "quiet", False):
+            return
         file = getattr(console, "file", None)
         if file is None:
             return
@@ -514,74 +495,33 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
 
     def _process_mlx_final(self, audio_input: np.ndarray) -> str:
         """Process final audio using MLX backend with streaming handler."""
-        # If we have fixed sentences from progressive updates, only transcribe the new part
-        if (
-            self.streaming_handler is not None
-            and hasattr(self.streaming_handler, "fixed_sentences")
-            and self.streaming_handler.fixed_sentences
-        ):
-            self._clear_live_transcription_line()
-
-            # Get fixed text from previous progressive updates
-            fixed_text = " ".join(self.streaming_handler.fixed_sentences).strip()
-
-            # Calculate where fixed part ends in audio
-            fixed_end_time = self.streaming_handler.fixed_end_time
-            sample_rate = 16000
-            fixed_end_sample = int(fixed_end_time * sample_rate)
-            if fixed_end_sample > len(audio_input):
-                logger.warning(
-                    "Ignoring stale progressive fixed text: fixed_end_sample=%d exceeds final audio samples=%d",
-                    fixed_end_sample,
-                    len(audio_input),
-                )
-                return self._process_mlx(audio_input)
-
-            # Only transcribe the part after fixed sentences
-            if fixed_end_sample < len(audio_input):
-                remaining_audio = audio_input[fixed_end_sample:]
-
-                import mlx.core as mx
-
-                audio_mx = mx.array(remaining_audio, dtype=mx.float32)
-                result = self.model.decode_chunk(audio_mx, verbose=False)
-
-                if hasattr(result, "text"):
-                    new_text = result.text.strip()
-                else:
-                    new_text = str(result).strip()
-
-                # Combine fixed + new
-                pred_text = f"{fixed_text} {new_text}".strip() if new_text else fixed_text
-            else:
-                # All audio already transcribed in progressive updates
-                pred_text = fixed_text
-
-            # Reset streaming handler for next utterance
-            self.streaming_handler.reset()
-        else:
-            # No progressive updates, transcribe everything
+        streamer = self.streaming_handler
+        if streamer is None or not getattr(streamer, "fixed_sentences", None):
             return self._process_mlx(audio_input)
 
-        return pred_text
+        self._clear_live_transcription_line()
+        fixed_text = " ".join(streamer.fixed_sentences).strip()
+        fixed_end = int(streamer.fixed_end_time * 16000)
+        if fixed_end > len(audio_input):
+            logger.warning(
+                "Ignoring stale progressive fixed text: fixed_end_sample=%d exceeds final audio samples=%d",
+                fixed_end,
+                len(audio_input),
+            )
+            return self._process_mlx(audio_input)
+
+        if fixed_end < len(audio_input):
+            remaining = self._process_mlx(audio_input[fixed_end:])
+            fixed_text = f"{fixed_text} {remaining}".strip()
+        streamer.reset()
+        return fixed_text
 
     def _process_mlx(self, audio_input: np.ndarray) -> str:
-        """Process audio using MLX backend."""
+        """Decode a complete recording or its remaining audio using MLX."""
         import mlx.core as mx
 
-        # Convert numpy array to mx.array
-        audio_mx = mx.array(audio_input, dtype=mx.float32)
-
-        # Call decode_chunk directly with the audio array
-        result = self.model.decode_chunk(audio_mx, verbose=False)
-
-        # Extract text from result
-        if hasattr(result, "text"):
-            pred_text = result.text.strip()
-        else:
-            pred_text = str(result).strip()
-
-        return pred_text
+        result = self.model.decode_chunk(mx.array(audio_input, dtype=mx.float32), verbose=False)
+        return result.text.strip() if hasattr(result, "text") else str(result).strip()
 
     def _process_nano_parakeet(self, audio_input: np.ndarray) -> str:
         """Process audio using nano-parakeet backend."""

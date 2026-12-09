@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest httpx
+      - run: python -m pip install pytest httpx2
       - run: PYTHONPATH=src python -m pytest -q tests/test_aivoiceagent_binding.py
       - name: Check modified Python files compile
         run: |
