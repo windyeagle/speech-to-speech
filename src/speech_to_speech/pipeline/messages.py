@@ -224,6 +224,9 @@ class TTSInput(PipelineMessage):
 
     tag: Literal["tts_input"] = "tts_input"
     text: str
+    # Actual synthesis text, original substring and dictionary revision are
+    # available to the host audit hook but never replace assistant text events.
+    aivoiceagent_speech_result: Any = Field(default=None, exclude=True, repr=False)
     language_code: Optional[str] = None
     selected_language: str | None = Field(default=None, exclude=True)
     tts_language_code: str | None = Field(default=None, exclude=True)

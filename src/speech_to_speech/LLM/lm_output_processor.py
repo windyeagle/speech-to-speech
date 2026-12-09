@@ -69,13 +69,18 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
         self._response_tts_language: str | None = None
         self._response_language_resolved = False
         self._assistant_language_probe = ""
+        self._aivoiceagent_speech_buffer = None
 
     def _start_response(self, response_key: str | None) -> str:
         key = response_key or self._response_key or uuid4().hex
         self._response_key = key
         return key
 
-    def _reset_response(self) -> None:
+    def _reset_response(self, response_key: str | None = None) -> None:
+        if response_key is not None and response_key != self._response_key:
+            return
+        if self._aivoiceagent_speech_buffer is not None:
+            self._aivoiceagent_speech_buffer.cancel()
         self._response_key = None
         self._tool_call_ids = []
         self._output_sequence = 0
@@ -85,6 +90,16 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
         self._response_tts_language = None
         self._response_language_resolved = False
         self._assistant_language_probe = ""
+
+    def _aivoiceagent_tts_inputs(self, tts_input: TTSInput) -> Iterator[TTSInput]:
+        binding = getattr(tts_input.runtime_config, "aivoiceagent_speech_frontend", None)
+        if self._aivoiceagent_speech_buffer is None and binding is not None:
+            from aivoiceagent_speech_frontend.plugin import create_buffer
+            self._aivoiceagent_speech_buffer = create_buffer()
+        if self._aivoiceagent_speech_buffer is None:
+            yield tts_input
+        else:
+            yield from self._aivoiceagent_speech_buffer.feed(tts_input)
 
     def _observe_assistant_language(self, text: str) -> None:
         if self._detected_assistant_language is not None:
@@ -139,7 +154,12 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             Response events, :class:`TTSInput`, or :class:`EndOfResponse`
         """
         if isinstance(lm_output, TokenUsage):
-            usage_response_key = self._start_response(lm_output.response_key)
+            if self._aivoiceagent_speech_buffer is not None and not self._aivoiceagent_speech_buffer.accepts(lm_output, control=True):
+                # Preserve billable usage with its old key without changing the
+                # currently speaking response or its pending synthesis buffer.
+                usage_response_key = lm_output.response_key or self._response_key or uuid4().hex
+            else:
+                usage_response_key = self._start_response(lm_output.response_key)
             usage_event = TokenUsageEvent(
                 input_tokens=lm_output.input_tokens or 0,
                 output_tokens=lm_output.output_tokens or 0,
@@ -163,7 +183,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     lm_output.turn_revision,
                 )
                 self._notify_generation_done(lm_output, response_key, succeeded=False)
-                self._reset_response()
+                self._reset_response(response_key)
                 if response_key is not None:
                     # Bypass downstream speculative gates with a lifecycle-only
                     # terminal. The router uses its key to cancel an opened stale
@@ -174,6 +194,11 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                         cleanup_only=True,
                     )
                 return
+            if self._aivoiceagent_speech_buffer is not None:
+                scope = getattr(self, "cancel_scope", None)
+                current = scope is None or lm_output.cancel_generation is None or not scope.is_stale(lm_output.cancel_generation)
+                terminal = lm_output.model_copy(update={"response_key": response_key})
+                yield from self._aivoiceagent_speech_buffer.finish(terminal, current=current)
             succeeded = lm_output.error is None and lm_output.status == "completed"
             self._notify_generation_done(lm_output, response_key, succeeded=succeeded)
             if succeeded and self._detected_assistant_language and self._tts_runtime_config is not None:
@@ -204,7 +229,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                 cancel_generation=lm_output.cancel_generation,
                 response_key=response_key,
             )
-            self._reset_response()
+            self._reset_response(response_key)
             return
 
         if not isinstance(lm_output, LLMResponseChunk):
@@ -216,6 +241,9 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             lm_output.turn_revision,
         ):
             logger.debug("Dropping stale LLM chunk for turn=%s rev=%s", lm_output.turn_id, lm_output.turn_revision)
+            return
+
+        if self._aivoiceagent_speech_buffer is not None and not self._aivoiceagent_speech_buffer.accepts(lm_output):
             return
 
         logger.debug("LM processor: parts=%s", transcript_for_log(lm_output.parts))
@@ -251,7 +279,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             yield event
             if (
                 not isinstance(part, AssistantTextPart)
-                or not part.text.strip()
+                or (not part.text.strip() and getattr(lm_output.runtime_config, "aivoiceagent_speech_frontend", None) is None)
                 or not response_wants_audio(lm_output.response)
             ):
                 continue
@@ -285,7 +313,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     self._response_tts_language = detected or selected
                 self._response_language_resolved = True
             selected = self._response_selected_language
-            yield TTSInput(
+            tts_input = TTSInput(
                 text=part.text,
                 language_code=language_code,
                 selected_language=selected,
@@ -302,6 +330,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                 response_key=response_key,
                 prefetch_transaction=lm_output.prefetch_transaction,
             )
+            yield from self._aivoiceagent_tts_inputs(tts_input)
 
     def on_session_end(self) -> None:
         self._reset_response()

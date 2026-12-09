@@ -46,6 +46,8 @@ class RuntimeConfig(BaseModel):
     # Set ONLY by server-side WS/WebRTC handshake, not session.update.
     # exclude=True prevents leaking credentials via session.created / updated.
     aivoiceagent_token: str | None = Field(default=None, exclude=True, repr=False)
+    # Server-bound private object, never accepted through Realtime session.update.
+    aivoiceagent_speech_frontend: object | None = Field(default=None, exclude=True, repr=False)
 
     @field_validator("session", mode="after")
     @classmethod

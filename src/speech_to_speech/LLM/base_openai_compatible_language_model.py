@@ -662,8 +662,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     sentence_batch = []
                 yield from self._record_tool_call(state, turn, event)
             elif isinstance(event, TextDelta):
-                if not turn.wants_audio:
-                    # Text-only: forward verbatim. Keep every character (no
+                if not turn.wants_audio or getattr(turn.runtime_config, "aivoiceagent_speech_frontend", None) is not None:
+                    # Text-only or enabled private TTS frontend: forward
+                    # original tokens; only the downstream synthesis path splits
+                    # and normalizes. Keep every character (no
                     # remove_unspeechable, which strips TTS-unfriendly symbols) and
                     # don't sentence-split (sent_tokenize collapses newlines/markdown).
                     state.clean_text += event.text
@@ -743,9 +745,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 # Text-only keeps every character verbatim; audio strips markdown
                 # and TTS-unfriendly symbols. Not per-delta here: each TextDelta
                 # in the non-streaming path already carries the full response.
-                spoken = event.text if not turn.wants_audio else remove_markdown(remove_unspeechable(event.text))
+                preserve = not turn.wants_audio or getattr(turn.runtime_config, "aivoiceagent_speech_frontend", None) is not None
+                spoken = event.text if preserve else remove_markdown(remove_unspeechable(event.text))
                 state.clean_text += spoken
-                out = spoken if not turn.wants_audio else spoken.strip()
+                out = spoken if preserve else spoken.strip()
                 if (
                     out
                     and not self._turn_is_cancelled(turn)

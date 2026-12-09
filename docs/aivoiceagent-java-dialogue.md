@@ -79,3 +79,18 @@ The demo's WebSocket connects to the configured URL and its WebRTC SDP proxy pre
 - Proper Java↔S2S media-session lifecycle callbacks, transport teardown, playback acknowledgements and end-to-end cancellation.
 - Partner engines, knowledge API, Laya decisions, STACS policy approval, ticket creation and human FreeSWITCH routing.
 - Production load capacity, personal data compliance, identity provider integration, on-prem Kylin ARM64.
+
+## Chinese synthesis text frontend (in-process)
+
+The six S2S integration files now contain the previously reviewed adapter. No deployment-time patch or separate HTTP process is required. The shared implementation and the independent HTTP service remain in the private voice-solution repository to keep one processing core. Install its pinned package into the same Python environment as S2S (from an authorized local checkout of voice-solution at commit `396cd564f0d016f14cdfdcc5606493a971e34bdc`):
+
+```sh
+python -m pip install '/absolute/path/to/voice-solution/runtime/speech_frontend[wetext,pinyin]'
+export AIVOICEAGENT_JAVA_BASE_URL=http://127.0.0.1:8080
+export AIVOICEAGENT_SPEECH_FRONTEND_ENABLED=1
+export AIVOICEAGENT_SPEECH_TTS_PROVIDER=QWEN3_TTS
+```
+
+For the dependency-free builtin normalizer omit extras. Publish the pronunciation dictionary in the Java management console and start a new Live. WS/WebRTC bind the immutable snapshot from Java's existing authenticated Live verification. No per-sentence Java requests. The frontend is off by default; remove the enable flag to retain the existing path. This integration is for the Java Chat Completions adapter; it does not alter partner-generated audio or guarantee Qwen phoneme control. Existing running sessions must be ended before restarting the S2S process.
+
+Integration provenance: voice-solution PR #17, commit `396cd564f0d016f14cdfdcc5606493a971e34bdc`; original reviewed S2S base `95aa89a60fb31d6a29487ba0c4fce7997eb40090`. The shared Python package is intentionally not copied into this public fork. The existing Java-bound test/patch baseline was tested previously; this commit verifies the six original blob hashes and applies the exact reviewed hunks. New full runtime tests have not been run on this environment.

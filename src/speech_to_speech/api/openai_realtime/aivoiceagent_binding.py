@@ -8,6 +8,8 @@ not sent to unrelated LLM services or echoed in session.updated.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from urllib.parse import urlsplit
 
@@ -66,6 +68,43 @@ async def verify_live_token(token: str | None, client: httpx.AsyncClient | None 
             return response.status_code == 200
         except httpx.RequestError:
             return False
+
+    if client is not None:
+        return await request_with(client)
+    async with httpx.AsyncClient(timeout=3.0, trust_env=False) as http:
+        return await request_with(http)
+
+
+async def verify_live_binding(token: str | None, client: httpx.AsyncClient | None = None) -> tuple[bool, object | None]:
+    """Validate once, then bind only the server-returned immutable dictionary.
+
+    Explicitly opt in after applying the private AIVoiceAgent frontend package.
+    No browser session.update field can select or replace this binding.
+    """
+    if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") != "1":
+        return await verify_live_token(token, client), None
+    token = normalize_token(token)
+    endpoint = java_base_url()
+    if not endpoint or not token:
+        return False, None
+
+    async def request_with(http: httpx.AsyncClient) -> tuple[bool, object | None]:
+        try:
+            response = await http.post(
+                endpoint + "/api/v1/internal/live/verify",
+                headers={"Authorization": "Bearer " + token},
+            )
+            if response.status_code != 200 or len(response.content) > 2 * 1024 * 1024:
+                return False, None
+            document = response.json()
+            if not isinstance(document, dict):
+                return False, None
+            from aivoiceagent_speech_frontend.plugin import bind_live
+            frontend = await asyncio.to_thread(bind_live, document)
+            return True, frontend
+        except (httpx.RequestError, ValueError, ImportError):
+            logging.getLogger(__name__).warning("speech.frontend.binding_rejected code=SPEECH_FRONTEND_BINDING_FAILED")
+            return False, None
 
     if client is not None:
         return await request_with(client)

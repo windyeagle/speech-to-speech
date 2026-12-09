@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from speech_to_speech.api.openai_realtime.aivoiceagent_binding import (
     TOKEN_QUERY_KEY,
     bearer_from_header,
     verify_live_token,
+    verify_live_binding,
 )
 from speech_to_speech.api.openai_realtime.aivoiceagent_binding import (
     enabled as aivoiceagent_enabled,
@@ -561,9 +563,14 @@ def create_app(
     @app.websocket("/v1/realtime")
     async def realtime_endpoint(ws: WebSocket) -> None:
         live_token = None
+        speech_frontend = None
         if aivoiceagent_enabled():
             live_token = ws.query_params.get(TOKEN_QUERY_KEY) or bearer_from_header(ws.headers.get("authorization"))
-            if not await verify_live_token(live_token):
+            if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1":
+                verified, speech_frontend = await verify_live_binding(live_token)
+            else:
+                verified = await verify_live_token(live_token)
+            if not verified:
                 await ws.close(code=1008, reason="Invalid or expired Live credential")
                 return
         offered_subprotocols = {
@@ -597,6 +604,7 @@ def create_app(
             unit.session.session_id = session_id
             if aivoiceagent_enabled():
                 unit.service._state(session_id).runtime_config.aivoiceagent_token = live_token
+                unit.service._state(session_id).runtime_config.aivoiceagent_speech_frontend = speech_frontend
             logger.info(f"Client connected to pipeline {unit.index} (session {session_id})")
 
             # Defensive: drain edge queues and reset events so stale data from a
@@ -699,11 +707,16 @@ def create_app(
         protocol as the WebSocket transport.
         """
         live_token = None
+        speech_frontend = None
         if aivoiceagent_enabled():
             live_token = request.query_params.get(TOKEN_QUERY_KEY) or bearer_from_header(
                 request.headers.get("authorization")
             )
-            if not await verify_live_token(live_token):
+            if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1":
+                verified, speech_frontend = await verify_live_binding(live_token)
+            else:
+                verified = await verify_live_token(live_token)
+            if not verified:
                 return Response(
                     content="Invalid or expired Live credential",
                     status_code=401,
@@ -745,6 +758,7 @@ def create_app(
             unit.session.session_id = session_id
             if aivoiceagent_enabled():
                 unit.service._state(session_id).runtime_config.aivoiceagent_token = live_token
+                unit.service._state(session_id).runtime_config.aivoiceagent_speech_frontend = speech_frontend
             logger.info(f"WebRTC client claiming pipeline {unit.index} (session {session_id})")
 
             # Defensive: drain edge queues and reset events so stale data from a
