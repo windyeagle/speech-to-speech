@@ -13,6 +13,7 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemInputAudioTranscriptionDeltaEvent,
     ConversationItemInputAudioTranscriptionFailedEvent,
+    ConversationItemRetrieveEvent,
     ConversationItemTruncateEvent,
     InputAudioBufferAppendEvent,
     InputAudioBufferCommitEvent,
@@ -25,7 +26,6 @@ from openai.types.realtime import (
     RealtimeConversationItemUserMessage,
     RealtimeError,
     RealtimeErrorEvent,
-    RealtimeSessionCreateRequest,
     ResponseAudioDeltaEvent,
     ResponseAudioDoneEvent,
     ResponseAudioTranscriptDeltaEvent,
@@ -49,8 +49,10 @@ from openai.types.realtime.conversation_item_input_audio_transcription_completed
     UsageTranscriptTextUsageDuration,
 )
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from speech_to_speech.api.openai_realtime.false_interruption import RetainedAudio, SuspendedReply
 from speech_to_speech.api.openai_realtime.handlers import (
     AudioHandler,
     ConversationHandler,
@@ -64,9 +66,16 @@ from speech_to_speech.api.openai_realtime.input_state import (
     PendingInputTerminal,
     SpeechToSpeechInputAudioTranscriptionSnapshotEvent,
 )
+from speech_to_speech.api.openai_realtime.reasoning import (
+    ResponseCreate,
+    SessionRequest,
+    SessionUpdate,
+    SpeechToSpeechReasoningDeltaEvent,
+)
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.api.openai_realtime.visemes import SpeechToSpeechVisemesEvent
 from speech_to_speech.LLM.chat import Chat, make_user_audio_message, make_user_message
+from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantResponseDoneEvent,
@@ -86,7 +95,9 @@ from speech_to_speech.pipeline.messages import GenerateResponseRequest
 from speech_to_speech.pipeline.queue_types import TextPromptItem
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker, TurnGateAction, TurnPhase
 from speech_to_speech.pipeline.transcript_logging import log_exception, transcript_for_log
-from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
+from speech_to_speech.pipeline.turn_latency import SpeechLatencyAnchor, TurnLatencyStore
+from speech_to_speech.speech_languages import SpeechLanguageCapabilities
+from speech_to_speech.utils.request_tracing import log_response_binding
 from speech_to_speech.utils.utils import _generate_id, audio_to_wav_base64
 
 logger = logging.getLogger(__name__)
@@ -119,11 +130,12 @@ _EVENT_TYPE_TO_MODEL: dict[str, type[BaseModel]] = {
     "input_audio_buffer.append": InputAudioBufferAppendEvent,
     "input_audio_buffer.commit": InputAudioBufferCommitEvent,
     "output_audio_buffer.clear": OutputAudioBufferClearEvent,
-    "session.update": SessionUpdateEvent,
+    "session.update": SessionUpdate,
     "conversation.item.create": ConversationItemCreateEvent,
     "conversation.item.delete": ConversationItemDeleteEvent,
     "conversation.item.truncate": ConversationItemTruncateEvent,
-    "response.create": ResponseCreateEvent,
+    "conversation.item.retrieve": ConversationItemRetrieveEvent,
+    "response.create": ResponseCreate,
     "response.cancel": ResponseCancelEvent,
 }
 
@@ -135,11 +147,13 @@ ClientEvent = Union[
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
     ConversationItemTruncateEvent,
+    ConversationItemRetrieveEvent,
     ResponseCreateEvent,
     ResponseCancelEvent,
 ]
 
 ServerEvent = Union[
+    SpeechToSpeechReasoningDeltaEvent,
     SpeechToSpeechVisemesEvent,
     SessionCreatedEvent,
     SessionUpdatedEvent,
@@ -149,6 +163,7 @@ ServerEvent = Union[
     InputAudioBufferCommittedEvent,
     ConversationItemCreatedEvent,
     ConversationItemDeletedEvent,
+    ConversationItemRetrieved,
     ConversationItemInputAudioTranscriptionDeltaEvent,
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemInputAudioTranscriptionFailedEvent,
@@ -265,6 +280,16 @@ class ConnState(BaseModel):
     last_item_id: Optional[str] = None
     acknowledged_item_ids: list[str] = Field(default_factory=list)
     deleted_input_turn_ids: dict[str, None] = Field(default_factory=dict)
+    # Final transcript sent to the client for each published speech item. The
+    # chat may hold different text (speaker annotations) or nothing (empty
+    # transcripts), so conversation.item.retrieve answers from here.
+    published_input_transcripts: dict[str, str] = Field(default_factory=dict)
+    # Speech items of turns dismissed as false interruptions. Like an empty
+    # transcript they never enter the chat, but the client was sent them.
+    dismissed_input_item_ids: set[str] = Field(default_factory=set)
+    # Delivered assistant messages that were audio. The chat holds their text,
+    # so retrieval restores the output_audio shape the client saw.
+    audio_output_item_ids: dict[str, None] = Field(default_factory=dict)
     current_response_params: RealtimeResponseCreateParams | None = None
     pending_assistant_item_id: Optional[str] = None
     pending_assistant_output_index: Optional[int] = None
@@ -278,6 +303,25 @@ class ConnState(BaseModel):
     # flags. Kept as plain internal data to avoid coupling connection state to
     # protocol event models.
     pending_text_outputs: list[dict[str, Any]] = Field(default_factory=list)
+    # Recent assistant audio items, oldest first: transcript segments with the
+    # pipeline-rate samples delivered after each. Truncation maps a playback
+    # position back to the transcript the user heard.
+    assistant_audio_segments: dict[str, list[list[Any]]] = Field(default_factory=dict)
+    # Played position (pipeline samples) each truncated assistant item was cut to.
+    assistant_audio_cuts: dict[str, int] = Field(default_factory=dict)
+    # False-interruption recovery (see false_interruption.py): audio delivered
+    # for the newest audio item, and the reply an unsettled interruption cut.
+    retained_audio: RetainedAudio | None = None
+    suspended: SuspendedReply | None = None
+    # Generation of a suspended reply. From its suspension on, its history is
+    # written from what is delivered, as an interrupted reply's is.
+    detached_response_key: str | None = None
+    # While a response carries a suspended reply on: the item its first
+    # message continues. That is none when nothing of the cut item was heard
+    # and it began the reply.
+    continued_item_id: str | None = None
+    # Language detected in the speech the newest implicit response answers.
+    last_input_language_code: str | None = None
     # Keyed by output index so response.done can preserve interleaving with
     # assistant message items.
     pending_function_calls: dict[int, RealtimeConversationItemFunctionCall] = Field(default_factory=dict)
@@ -299,6 +343,7 @@ class ConnState(BaseModel):
     # calls establish which turn a later generation can actually answer.
     input_turn_by_item_id: dict[str, InputTurnReference] = Field(default_factory=dict)
     input_turn_by_call_id: dict[str, InputTurnReference] = Field(default_factory=dict)
+    speech_latency_anchors: dict[tuple[str, int | None], SpeechLatencyAnchor] = Field(default_factory=dict)
     response_tool_inputs: dict[str, set[str]] = Field(default_factory=dict)
     # Recent acknowledgements outlive history trimming, with bounded retention.
     answered_tool_call_ids: dict[str, None] = Field(default_factory=dict)
@@ -346,9 +391,21 @@ class ConnState(BaseModel):
         self.pending_response_keys.discard(response_key)
         self.pending_token_usage.pop(response_key, None)
         self.closed_response_keys[response_key] = None
+        if response_key == self.detached_response_key:
+            self.detached_response_key = None
         while len(self.closed_response_keys) > 128:
             self.closed_response_keys.pop(next(iter(self.closed_response_keys)))
         self.response_pending = bool(self.pending_response_keys)
+
+    @property
+    def carries_on_reply(self) -> bool:
+        """Whether the open response carries a suspended reply on."""
+        return self.current_response_key is not None and self.current_response_key == self.detached_response_key
+
+    def published_outside_chat(self, item_id: str) -> bool:
+        """Whether the client was sent this speech item although it never entered the chat."""
+        transcript = self.published_input_transcripts.get(item_id)
+        return transcript == "" or (transcript is not None and item_id in self.dismissed_input_item_ids)
 
 
 class RealtimeService:
@@ -367,6 +424,8 @@ class RealtimeService:
         speculative_turns: SpeculativeTurnTracker | None = None,
         turn_latency_store: TurnLatencyStore | None = None,
         default_instructions: str | None = None,
+        min_interruption_words: int = 0,
+        false_interruption_timeout_ms: int = 2000,
     ) -> None:
         self.text_prompt_queue = text_prompt_queue
         self.should_listen = should_listen
@@ -376,10 +435,18 @@ class RealtimeService:
         if speculative_turns is not None:
             speculative_turns.wait_observer = self.turn_latency_store.record_smart_wait
         self._default_instructions = default_instructions
+        self.min_interruption_words = max(0, min_interruption_words)
+        self.false_interruption_timeout_ms = max(1, false_interruption_timeout_ms)
+        # False when the pipeline has no STT: nothing would settle an interruption.
+        self.transcribes_speech: bool = True
         # None means the active backend does not declare a complete language set.
         self.stt_supported_languages: set[str] | None = None
         self.tts_supported_languages: set[str] | None = None
+        self.stt_language_capabilities = SpeechLanguageCapabilities()
+        self.tts_language_capabilities = SpeechLanguageCapabilities()
         self.stt_auto_reset_supported: bool = True
+        # True replaces a session language the STT model does not cover with "auto" instead of refusing it.
+        self.stt_unsupported_language_auto: bool = False
         self._conns: dict[str, ConnState] = {}
         self.total_usage = GlobalUsageMetrics()
 
@@ -401,7 +468,59 @@ class RealtimeService:
             ResponseFailedEvent: self._on_response_failed,
         }
 
+    def get_language_capabilities(self) -> dict[str, Any]:
+        """Describe coverage separately from valid named session selections."""
+
+        def languages(codes: frozenset[str] | set[str] | None) -> list[dict[str, str | None]] | None:
+            if codes is None:
+                return None
+            return [{"code": code, "name": WHISPER_LANGUAGE_TO_LLM_LANGUAGE.get(code)} for code in sorted(codes)]
+
+        def describe(capabilities: SpeechLanguageCapabilities) -> dict[str, Any]:
+            return {
+                "languages": languages(capabilities.languages),
+                "supports_language_selection": capabilities.supports_language_selection,
+                "supports_auto": capabilities.supports_auto,
+            }
+
+        stt, tts = self.stt_language_capabilities, self.tts_language_capabilities
+        shared = None if stt.languages is None or tts.languages is None else stt.languages & tts.languages
+        selectable: set[str] | None = None
+        for capabilities, allowed in (
+            (stt, self.stt_supported_languages),
+            (tts, self.tts_supported_languages),
+        ):
+            if not capabilities.supports_language_selection:
+                selectable = set()
+                break
+            for known in (capabilities.languages, allowed):
+                if known is not None:
+                    selectable = set(known) if selectable is None else selectable.intersection(known)
+        # A partial known set cannot establish complete coverage for a selector.
+        if selectable and shared is None:
+            selectable = None
+        return {
+            "stt": describe(stt),
+            "tts": describe(tts),
+            "conversation": {
+                "languages": languages(shared),
+                "selectable_languages": languages(selectable),
+                "session_auto_supported": self.stt_auto_reset_supported,
+            },
+        }
+
     # ── Connection lifecycle ─────────────────────
+
+    def session_min_interruption_words(self, conn_id: str) -> int:
+        cfg = self._state(conn_id).runtime_config
+        # Recovery needs a transcript to decide on and speech that interrupts.
+        if not self.transcribes_speech or not cfg.interrupt_response_enabled:
+            return 0
+        return self.min_interruption_words if cfg.min_interruption_words is None else cfg.min_interruption_words
+
+    def session_false_interruption_timeout_s(self, conn_id: str) -> float:
+        override = self._state(conn_id).runtime_config.false_interruption_timeout_ms
+        return (self.false_interruption_timeout_ms if override is None else override) / 1000.0
 
     def register(self) -> str:
         """Register a new connection and return its session_id."""
@@ -410,12 +529,13 @@ class RealtimeService:
         state = ConnState(
             runtime_config=RuntimeConfig(
                 chat=Chat(self._chat_size),
-                session=RealtimeSessionCreateRequest(
+                session=SessionRequest(
                     type="realtime",
                     instructions=self._default_instructions,
                 ),
             )
         )
+        state.runtime_config.bind_trace_session(state.session_id)
         self._conns[state.session_id] = state
         self.total_usage.connections += 1
         return state.session_id
@@ -451,13 +571,34 @@ class RealtimeService:
         *,
         turn_id: str | None = None,
         turn_revision: int | None = None,
+        parent_response_key: str | None = None,
+        parent_call_id: str | None = None,
+        source: Literal["speech", "client", "tool"] = "speech",
+        speech_anchor: SpeechLatencyAnchor | None = None,
     ) -> None:
-        self.turn_latency_store.get_or_create_response(
+        existing = self.turn_latency_store.get_response(response_key)
+        tracker = self.turn_latency_store.get_or_create_response(
             response_key,
             turn_id=turn_id,
             turn_revision=turn_revision,
             session_id=conn_id,
+            parent_response_key=parent_response_key,
+            parent_call_id=parent_call_id,
         )
+        tracker.source = source
+        if existing is None:
+            log_response_binding(
+                session_id=self._state(conn_id).session_id,
+                response_key=response_key,
+                turn_id=turn_id,
+                turn_revision=turn_revision,
+                source=source,
+            )
+        if source == "speech" and speech_anchor is None and turn_id is not None:
+            speech_anchor = self._state(conn_id).speech_latency_anchors.get((turn_id, turn_revision))
+        tracker.speech_anchor = speech_anchor
+        if speech_anchor is not None:
+            speech_anchor.requested = True
 
     # ── Client event parsing ─────────────────────
 
@@ -517,8 +658,10 @@ class RealtimeService:
         self,
         conn_id: str,
         response_key: str | None = None,
+        samples: int = 0,
+        pcm: bytes = b"",
     ) -> tuple[str, str, int, list[ServerEvent]]:
-        return self.audio.begin_audio_output(conn_id, response_key)
+        return self.audio.begin_audio_output(conn_id, response_key, samples, pcm)
 
     def encode_audio_chunk(
         self,
@@ -538,6 +681,12 @@ class RealtimeService:
     def handle_response_create(self, conn_id: str, event: ResponseCreateEvent) -> ServerEvent | None:
         return self.response.handle_response_create(conn_id, event)
 
+    def handle_conversation_item_truncate(self, conn_id: str, event: ConversationItemTruncateEvent) -> None:
+        self.response.handle_conversation_item_truncate(conn_id, event)
+
+    def truncate_unplayed_audio(self, conn_id: str, unplayed_ms: float) -> None:
+        self.response.truncate_unplayed_audio(conn_id, unplayed_ms)
+
     def handle_response_cancel(self, conn_id: str) -> list[ServerEvent]:
         return self.response.handle_response_cancel(conn_id)
 
@@ -553,6 +702,12 @@ class RealtimeService:
     def close_pending_responses(self, conn_id: str) -> None:
         """Cancel queued responses without losing usage already reported by their LMs."""
         st = self._state(conn_id)
+        # Close eligibility before discarding private prefetch work removes
+        # its tracker/key. Ordinary prefetch replacement keeps its anchor.
+        for response_key in tuple(st.pending_response_keys):
+            tracker = self.turn_latency_store.get_response(response_key)
+            if tracker is not None and tracker.speech_anchor is not None:
+                tracker.speech_anchor.close()
         self.response.discard_tool_followup_prefetch(conn_id)
         for response_key in tuple(st.pending_response_keys):
             self.close_response_key(conn_id, response_key)
@@ -591,6 +746,11 @@ class RealtimeService:
         # Hidden follow-up work captured the old history; it cannot be reused.
         self.response.discard_tool_followup_prefetch(conn_id)
         return self.conversation.handle_conversation_item_delete(conn_id, event)
+
+    def handle_conversation_item_retrieve(
+        self, conn_id: str, event: ConversationItemRetrieveEvent
+    ) -> list[ServerEvent]:
+        return self.conversation.handle_conversation_item_retrieve(conn_id, event)
 
     def dispatch_pipeline_event(self, conn_id: str, event: PipelineEvent) -> list[ServerEvent]:
         """Route an internal pipeline event to the appropriate handler."""
@@ -673,6 +833,37 @@ class RealtimeService:
         )
 
     def response_input_turn(self, conn_id: str, *, origin_call_ids: set[str] | None = None) -> InputTurnReference:
+        return self._response_input(conn_id, origin_call_ids=origin_call_ids)[0]
+
+    def response_latency_context(
+        self, conn_id: str, *, origin_call_ids: set[str] | None = None
+    ) -> tuple[InputTurnReference, Literal["speech", "client", "tool"], SpeechLatencyAnchor | None]:
+        reference, continuation = self._response_input(conn_id, origin_call_ids=origin_call_ids)
+        if origin_call_ids is not None:
+            # A rebuilt prefetch still has the original generation ownership,
+            # but a user item supplied after those calls supersedes its timing.
+            for item in reversed(self._state(conn_id).runtime_config.chat.copy().buffer):
+                if isinstance(item, RealtimeConversationItemFunctionCall):
+                    if item.call_id in origin_call_ids:
+                        break
+                elif isinstance(item, RealtimeConversationItemUserMessage):
+                    if self._state(conn_id).input_turn_by_item_id.get(item.id or "") != reference:
+                        return (reference[0], reference[1], None), "client", None
+                    break
+        anchor = (
+            self._state(conn_id).speech_latency_anchors.get((reference[0], reference[1]))
+            if reference[0] is not None and (not continuation or reference[2] is not None)
+            else None
+        )
+        if anchor is not None and anchor.available and (continuation or not anchor.requested):
+            return reference, "tool" if continuation else "speech", anchor
+        # Identity still follows input for speculative gates; only the timing
+        # anchor is ineligible. A previous answer is not fresh speech input.
+        return (reference[0], reference[1], None), "tool" if continuation else "client", None
+
+    def _response_input(
+        self, conn_id: str, *, origin_call_ids: set[str] | None = None
+    ) -> tuple[InputTurnReference, bool]:
         """Resolve generation ownership from supplied conversation input.
 
         A listening cursor is not input to generation. Tool continuations keep
@@ -682,14 +873,17 @@ class RealtimeService:
         """
         st = self._state(conn_id)
         reference: InputTurnReference = (None, None, None)
+        continuation = origin_call_ids is not None
         if origin_call_ids is not None:
             references = {st.input_turn_by_call_id.get(call_id, (None, None, None)) for call_id in origin_call_ids}
             if len(references) == 1:
                 reference = references.pop()
         else:
             tool_reference: InputTurnReference | None = None
+            unconsumed_tool_output = False
             for item in reversed(st.runtime_config.chat.copy().buffer):
                 if isinstance(item, RealtimeConversationItemFunctionCallOutput):
+                    unconsumed_tool_output |= item.call_id not in st.answered_tool_call_ids
                     if tool_reference is None:
                         tool_reference = st.input_turn_by_call_id.get(item.call_id, (None, None, None))
                     continue
@@ -700,13 +894,15 @@ class RealtimeService:
                     break
                 if isinstance(item, RealtimeConversationItemFunctionCall) and tool_reference is not None:
                     reference = tool_reference
+                    continuation = unconsumed_tool_output
                     break
             else:
                 if tool_reference is not None:
                     reference = tool_reference
+                    continuation = unconsumed_tool_output
         turns = self.speculative_turns
         if turns is None or reference[0] is None:
-            return reference
+            return reference, continuation
         # Once a newer turn has closed (for example after an empty or failed
         # transcript), no speech is waiting on this response, so it moves to
         # that turn instead of being dropped as stale with its origin. Read
@@ -714,8 +910,8 @@ class RealtimeService:
         # LISTENING.
         current = turns.current_turn()
         if current == reference[:2] or turns.phase != TurnPhase.CLOSED:
-            return reference
-        return current[0], current[1], None
+            return reference, continuation
+        return (current[0], current[1], None), continuation
 
     def record_input_turn(
         self, conn_id: str, item_id: str, turn_id: str | None, revision: int | None, stopped_at_s: float | None
@@ -727,6 +923,10 @@ class RealtimeService:
             key: value for key, value in st.input_turn_by_item_id.items() if key in retained_ids
         }
         st.input_turn_by_item_id[item_id] = (turn_id, revision, stopped_at_s)
+        if turn_id is not None:
+            st.speech_latency_anchors.setdefault((turn_id, revision), SpeechLatencyAnchor())
+            while len(st.speech_latency_anchors) > 128:
+                st.speech_latency_anchors.pop(next(iter(st.speech_latency_anchors)))
 
     def _input_turn_accounting(self, conn_id: str, turn_id: str | None) -> InputTurnAccounting | None:
         if turn_id is None:
@@ -759,8 +959,22 @@ class RealtimeService:
             accounting.speech_stopped_at_s = event.speech_stopped_at_s
 
         cfg = st.runtime_config
-        transcript = event.transcript
-        if event.speaker_attribution is not None:
+        # A turn that only interrupted a reply and had too few words is
+        # published to the client, but neither enters the chat nor is answered.
+        # ``note_interrupting_event`` decided that before this event was dispatched.
+        dismissed = (
+            st.suspended is not None
+            and st.suspended.dismissed
+            and event.turn_id is not None
+            and st.suspended.turn_id == event.turn_id
+        )
+        transcript = "" if dismissed else event.transcript
+        # A reopened turn keeps its item, so a later revision can undo this.
+        if dismissed:
+            st.dismissed_input_item_ids.add(completed_events[0].item_id)
+        else:
+            st.dismissed_input_item_ids.discard(completed_events[0].item_id)
+        if transcript and event.speaker_attribution is not None:
             transcript = event.speaker_attribution.for_llm(transcript)
         user_item_id = accounting.user_item_id if accounting is not None else None
         user_message = make_user_message(transcript)
@@ -801,6 +1015,7 @@ class RealtimeService:
                 turn_revision=event.turn_revision,
             )
             st.mark_response_pending(request.response_key)
+            st.last_input_language_code = event.language_code
             queue.put(request)
         else:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)

@@ -27,6 +27,7 @@ from speech_to_speech.pipeline.events import (
 from speech_to_speech.pipeline.history import ResponseHistory
 from speech_to_speech.pipeline.messages import (
     AUDIO_RESPONSE_DONE,
+    AssistantReasoningPart,
     AssistantTextPart,
     AssistantToolCallPart,
     AudioOutput,
@@ -44,11 +45,13 @@ def _audio(samples: int = 3_200) -> bytes:
     return wave.tobytes()
 
 
-def _queue_completed_response(env: _ServerEnv, response_key: str, text: str) -> None:
+def _queue_completed_response(
+    env: _ServerEnv, response_key: str, text: str, *, reasoning: list[AssistantReasoningPart] | None = None
+) -> None:
     env.output_queue.put(
         AssistantOutputEvent(
             response_key=response_key,
-            parts=[AssistantTextPart(text=text)],
+            parts=[*(reasoning or []), AssistantTextPart(text=text)],
         )
     )
     env.output_queue.put(AudioOutput(audio=_audio(), response_key=response_key))
@@ -100,7 +103,7 @@ def main() -> None:
             "turnDetection": getattr(audio_input.turn_detection, "type", None),
             "inputRate": getattr(audio_input.format, "rate", None),
             "outputRate": getattr(audio_output.format, "rate", None),
-            "tools": [tool.name for tool in session.tools],
+            "tools": [tool.name for tool in session.tools or []],
             "toolOutputs": outputs,
             "responseRequests": env.text_prompt_queue.qsize(),
             "inResponse": st.in_response,
@@ -117,8 +120,19 @@ def main() -> None:
         _queue_completed_response(env, _response_key(env, "voice"), "Hello from the compatibility test.")
         return {"ok": True}
 
+    @env.app.post("/test/reasoning")
+    async def reasoning():
+        response_key = _response_key(env, "reasoning")
+        _queue_completed_response(
+            env,
+            response_key,
+            "Option A is the better fit.",
+            reasoning=[AssistantReasoningPart(text="Compare the choices first.")],
+        )
+        return {"ok": True}
+
     @env.app.post("/test/start-audio")
-    async def start_audio():
+    async def start_audio(seconds: float = 1.0):
         if not list(env.service._conns):
             raise HTTPException(status_code=409, detail="No SDK session")
         response_key = _response_key(env, "interrupt")
@@ -128,7 +142,7 @@ def main() -> None:
                 parts=[AssistantTextPart(text="This response will be interrupted.")],
             )
         )
-        env.output_queue.put(AudioOutput(audio=_audio(16_000), response_key=response_key))
+        env.output_queue.put(AudioOutput(audio=_audio(int(16_000 * seconds)), response_key=response_key))
         return {"ok": True}
 
     @env.app.post("/test/settle-audio")
@@ -144,6 +158,20 @@ def main() -> None:
         if not list(env.service._conns):
             raise HTTPException(status_code=409, detail="No SDK session")
         env.text_output_queue.put(SpeechStartedEvent())
+        return {"ok": True}
+
+    @env.app.post("/test/noise-start")
+    async def noise_start():
+        if not list(env.service._conns):
+            raise HTTPException(status_code=409, detail="No SDK session")
+        env.text_output_queue.put(SpeechStartedEvent(turn_id="noise", turn_revision=0))
+        return {"ok": True}
+
+    @env.app.post("/test/noise-end")
+    async def noise_end():
+        # Speech recognition hears a cough as a short word.
+        env.text_output_queue.put(SpeechStoppedEvent(turn_id="noise", turn_revision=0))
+        env.text_output_queue.put(TranscriptionCompletedEvent(transcript="Oh.", turn_id="noise", turn_revision=0))
         return {"ok": True}
 
     @env.app.post("/test/tool")

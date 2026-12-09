@@ -74,6 +74,10 @@ class PartialTranscription(PipelineMessage):
     turn_id: str | None = None
     turn_revision: int | None = None
 
+    @classmethod
+    def from_audio(cls, audio: VADAudio, text: str) -> PartialTranscription:
+        return cls(text=text, turn_id=audio.turn_id, turn_revision=audio.turn_revision)
+
 
 class Transcription(PipelineMessage):
     """Final transcription result."""
@@ -85,6 +89,16 @@ class Transcription(PipelineMessage):
     turn_id: str | None = None
     turn_revision: int | None = None
     speech_stopped_at_s: float | None = None
+
+    @classmethod
+    def from_audio(cls, audio: VADAudio, text: str, language_code: str | None) -> Transcription:
+        return cls(
+            text=text,
+            language_code=language_code,
+            turn_id=audio.turn_id,
+            turn_revision=audio.turn_revision,
+            speech_stopped_at_s=audio.speech_end_at_s,
+        )
 
 
 class TranscriptionFailure(PipelineMessage):
@@ -114,8 +128,16 @@ class AssistantToolCallPart(BaseModel):
     tool: ResponseFunctionToolCall
 
 
+class AssistantReasoningPart(BaseModel):
+    """Provider-exposed reasoning or summary, never speech or answer text."""
+
+    type: Literal["reasoning"] = "reasoning"
+    text: str
+    kind: Literal["reasoning", "summary"] = "reasoning"
+
+
 AssistantOutputPart: TypeAlias = Annotated[
-    AssistantTextPart | AssistantToolCallPart,
+    AssistantTextPart | AssistantToolCallPart | AssistantReasoningPart,
     Field(discriminator="type"),
 ]
 
@@ -203,6 +225,7 @@ class EndOfResponse(PipelineMessage):
     """
 
     history: ResponseHistory | None = Field(default=None, exclude=True, repr=False)
+    reasoning: list[AssistantReasoningPart] = Field(default_factory=list)
 
     tag: Literal["end_of_response"] = "end_of_response"
     turn_id: str | None = None

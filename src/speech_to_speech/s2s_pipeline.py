@@ -15,10 +15,9 @@ from typing import Any, Literal, Optional, Sequence
 
 import nltk
 import torch
-from rich.console import Console
 from transformers import HfArgumentParser
 
-from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit
+from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal, PipelineUnit
 from speech_to_speech.arguments_classes.language_model_arguments import MLX_DEFAULT_LM_MODEL
 from speech_to_speech.arguments_classes.local_audio_arguments import LocalAudioArguments
 from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
@@ -37,6 +36,7 @@ from speech_to_speech.backend_registry import (
     create_backend_handler,
 )
 from speech_to_speech.pipeline.cancel_scope import CancelScope
+from speech_to_speech.pipeline.console import console, model_startup_output
 from speech_to_speech.pipeline.queue_types import (
     AudioInItem,
     AudioOutItem,
@@ -53,6 +53,11 @@ from speech_to_speech.pipeline.transcript_logging import (
     warn_if_log_transcripts_enabled,
 )
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
+from speech_to_speech.speech_languages import (
+    SpeechLanguageCapabilities,
+    backend_language_capabilities,
+    normalize_language,
+)
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.utils.utils import resolve_device
@@ -73,7 +78,6 @@ except (LookupError, OSError):
 CURRENT_DIR = Path(__file__).resolve().parent
 os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(CURRENT_DIR, "tmp")
 
-console = Console()
 logger = logging.getLogger(__name__)
 logging.getLogger("numba").setLevel(logging.WARNING)  # quiet down numba logs
 
@@ -319,10 +323,10 @@ def check_mac_settings(module_kwargs: ModuleArguments) -> None:
             logger.warning(
                 "For macOS users, it is recommended to use mlx-lm. You can activate it by passing --llm_backend mlx-lm."
             )
-        if module_kwargs.tts not in ("pocket", "kokoro", "omnivoice", "qwen3"):
+        if module_kwargs.tts not in ("pocket", "phonon", "kokoro", "omnivoice", "irodori", "qwen3"):
             logger.warning(
                 "For macOS users, it is recommended to use qwen3 for TTS "
-                "(pocket, kokoro, and omnivoice are also valid options)."
+                "(pocket, phonon, kokoro, omnivoice, and irodori are also valid options)."
             )
 
 
@@ -339,10 +343,21 @@ def apply_torch_num_threads(module_kwargs: ModuleArguments) -> None:
 
 def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSelection) -> None:
     validate_torch_num_threads(module_kwargs.torch_num_threads)
+    for kind in ("stt", "tts"):
+        declared = getattr(module_kwargs, f"{kind}_supported_languages")
+        if declared is not None:
+            normalized = SpeechLanguageCapabilities(languages=frozenset(declared)).languages
+            setattr(module_kwargs, f"{kind}_supported_languages", sorted(normalized or ()))
     if module_kwargs.diarization_model_name and module_kwargs.stt == "none":
         raise ValueError("Speaker-aware conversation requires an STT backend; --stt none does not produce transcripts.")
     if module_kwargs.diarization_model_name and not 0 < module_kwargs.diarization_threshold < 1:
         raise ValueError("--diarization_threshold must be between 0 and 1.")
+    if module_kwargs.min_interruption_words < 0:
+        raise ValueError("--min_interruption_words must not be negative.")
+    if module_kwargs.false_interruption_timeout_ms <= 0:
+        raise ValueError("--false_interruption_timeout_ms must be greater than 0.")
+    if module_kwargs.min_interruption_words > 0 and module_kwargs.stt == "none":
+        raise ValueError("--min_interruption_words requires an STT backend; --stt none does not produce transcripts.")
     if module_kwargs.tts is None:
         module_kwargs.tts = "qwen3"
     if module_kwargs.stt == "none" and not llm_backend.spec.capabilities.supports_audio_input:
@@ -362,6 +377,11 @@ def prepare_all_args(args: ParsedArguments) -> None:
     """Validate selectors and apply the global device to selected configs only."""
 
     prepare_module_args(args.module_kwargs, args.llm_backend)
+    if args.module_kwargs.stt == "none":
+        args.llm_backend = replace(
+            args.llm_backend,
+            config={**args.llm_backend.config, "audio_input": True},
+        )
     if args.module_kwargs.device is None:
         return
     for field_name in ("stt_backend", "llm_backend", "tts_backend"):
@@ -392,6 +412,7 @@ def _build_handlers(
     speculative_turns: SpeculativeTurnTracker,
     cancel_scope: CancelScope,
     pipeline_index: int,
+    response_playing: Event | None = None,
     resource_ledger: list[Any] | None = None,
 ) -> list[Any]:
     """Build a handler chain: VAD → STT/AudioInput → LM → TTS."""
@@ -409,6 +430,7 @@ def _build_handlers(
             },
             "text_output_queue": text_output_queue,
             "speculative_turns": speculative_turns,
+            "response_playing": response_playing,
         },
     )
 
@@ -432,7 +454,7 @@ def _build_handlers(
         if diarization_device == "cpu":
             logger.warning(
                 "Diarization is using CPU; sustained speech can outpace inference and disable speaker labels "
-                "until reconnect. CUDA or MPS is recommended for live sessions."
+                "until reconnect. CUDA, NPU, or MPS is recommended for live sessions."
             )
         diarizer = StreamingDiarizer.from_pretrained(
             module_kwargs.diarization_model_name,
@@ -472,13 +494,15 @@ def _build_handlers(
         pipeline_index=pipeline_index,
         sample_rate=vad_handler_kwargs.sample_rate,
         enable_live_transcription=module_kwargs.enable_live_transcription,
-        live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
     )
     stt_handler = create_backend_handler(stt_backend, stt_context)
     if resource_ledger is not None:
         resource_ledger.append(stt_handler)
     if stt_backend.spec.capabilities.streams_audio_chunks:
         vad.streaming_stt_sink = stt_handler
+    if stt_backend.name == "openai" and stt_backend.config.get("max_window_s") is not None:
+        vad.transcription_window_samples = int(stt_backend.config["max_window_s"] * vad.sample_rate)
+        stt_handler.window_partials_enabled = module_kwargs.enable_live_transcription
     speech_input_handlers = [stt_handler]
     if needs_notifier:
         transcription_notifier = TranscriptionNotifier(
@@ -506,7 +530,6 @@ def _build_handlers(
             pipeline_index=pipeline_index,
             sample_rate=vad_handler_kwargs.sample_rate,
             enable_live_transcription=module_kwargs.enable_live_transcription,
-            live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
             detect_llm_output_language=module_kwargs.detect_llm_output_language,
         )
 
@@ -527,6 +550,7 @@ def _build_handlers(
             "speculative_turns": speculative_turns,
             "text_output_queue": text_output_queue,
             "detect_llm_output_language": module_kwargs.detect_llm_output_language,
+            "cancel_scope": cancel_scope,
         },
     )
 
@@ -565,6 +589,8 @@ def _build_handlers(
 
 
 def _stt_session_languages(selection: BackendSelection, handler: Any) -> set[str] | None:
+    if selection.name == "zerogpu":
+        return set(handler.language_capabilities.languages)
     if selection.name == "nemotron-streaming" and getattr(handler, "_is_farsi", False):
         return {"fa"}
     if selection.name == "faster-whisper":
@@ -572,11 +598,20 @@ def _stt_session_languages(selection: BackendSelection, handler: Any) -> set[str
         return set(supported) if supported is not None else None
     if selection.name == "whisper":
         generation_config = getattr(getattr(handler, "model", None), "generation_config", None)
-        # Transformers rejects any language argument for an English-only checkpoint.
-        return set() if getattr(generation_config, "is_multilingual", None) is False else None
+        return {"en"} if getattr(generation_config, "is_multilingual", None) is False else None
     if selection.name == "qwen3-asr":
         return set(modules[type(handler).__module__].SUPPORTED_LANGUAGES)
-    if selection.name in {"parakeet-tdt", "parakeet-unified", "paraformer", "openai-realtime", "vllm-realtime"}:
+    if selection.name == "openai-realtime":
+        configured = selection.config.get("language")
+        if isinstance(configured, str) and configured.strip():
+            return {normalize_language(configured)}
+    if selection.name in {
+        "parakeet-tdt",
+        "parakeet-unified",
+        "paraformer",
+        "openai-realtime",
+        "vllm-realtime",
+    }:
         return set()
     return None
 
@@ -612,14 +647,15 @@ def _build_pipeline_unit(
     speculative_turns = SpeculativeTurnTracker()
     turn_latency_store = TurnLatencyStore()
     speculative_turns.wait_observer = turn_latency_store.record_smart_wait
+    output_signal = OutputSignal()
     recv_audio_chunks_queue: Queue[AudioInItem] = Queue()
-    send_audio_chunks_queue: Queue[AudioOutItem] = Queue()
+    send_audio_chunks_queue: Queue[AudioOutItem] = NotifyingQueue(signal=output_signal)
     spoken_prompt_queue: Queue[VADOutItem] = Queue()
     stt_output_queue: Queue[STTOutItem] = Queue()
     text_prompt_queue: Queue[TextPromptItem] = Queue()
     lm_response_queue: Queue[LMOutItem] = Queue()
     lm_processed_queue: Queue[TTSInItem] = Queue()
-    text_output_queue: Queue[TextEventItem] = Queue()
+    text_output_queue: Queue[TextEventItem] = NotifyingQueue(signal=output_signal)
 
     chat_size = llm_selection.config.get("chat_size", 10)
     default_instructions = llm_selection.config.get("init_chat_prompt")
@@ -631,6 +667,8 @@ def _build_pipeline_unit(
         speculative_turns=speculative_turns,
         turn_latency_store=turn_latency_store,
         default_instructions=default_instructions,
+        min_interruption_words=module_kwargs.min_interruption_words,
+        false_interruption_timeout_ms=module_kwargs.false_interruption_timeout_ms,
     )
 
     if module_kwargs.enable_live_transcription and not stt_selection.spec.capabilities.streams_audio_chunks:
@@ -656,6 +694,7 @@ def _build_pipeline_unit(
         speculative_turns=speculative_turns,
         cancel_scope=cancel_scope,
         pipeline_index=index,
+        response_playing=response_playing,
         **({"resource_ledger": resource_ledger} if resource_ledger is not None else {}),
     )
     for h in handlers:
@@ -663,16 +702,25 @@ def _build_pipeline_unit(
         h.turn_latency_store = turn_latency_store
 
     # Validate only against language sets already known to the active backends.
-    # Faster Whisper reports the loaded checkpoint's actual language set.
-    service.stt_supported_languages = _stt_session_languages(stt_selection, handlers[1])
+    # The fixed suffix is STT → [notifier] → LM → processor → TTS → [visemes].
+    tts_index = -2 if module_kwargs.enable_visemes else -1
+    stt_index = tts_index - (3 if stt_selection.spec.capabilities.bypasses_transcription_notifier else 4)
+    stt_handler = handlers[stt_index]
+    service.stt_supported_languages = _stt_session_languages(stt_selection, stt_handler)
+    service.transcribes_speech = module_kwargs.stt != "none"
+    if module_kwargs.stt_unsupported_language not in {"reject", "auto"}:
+        raise ValueError("--stt_unsupported_language must be 'reject' or 'auto'")
+    service.stt_unsupported_language_auto = module_kwargs.stt_unsupported_language == "auto"
     setup_language = stt_selection.config.get("language")
     service.stt_auto_reset_supported = not (
         stt_selection.name == "openai-realtime" and isinstance(setup_language, str) and bool(setup_language.strip())
     )
 
-    tts_handler = handlers[-2] if module_kwargs.enable_visemes else handlers[-1]
+    tts_handler = handlers[tts_index]
     tts_module = modules[type(tts_handler).__module__]
-    if tts_selection.name == "kokoro":
+    if tts_selection.name == "zerogpu":
+        service.tts_supported_languages = set(tts_handler.supported_languages)
+    elif tts_selection.name == "kokoro":
         service.tts_supported_languages = {"en", "ja", "zh", "fr", "es", "it", "pt", "hi"}
     elif tts_selection.name == "facebookMMS":
         service.tts_supported_languages = set(tts_module.WHISPER_LANGUAGE_TO_FACEBOOK_LANGUAGE)
@@ -682,8 +730,50 @@ def _build_pipeline_unit(
         service.tts_supported_languages = {code for code in tts_module.QWEN3_LANGUAGE_ALIASES if len(code) == 2}
     elif tts_selection.name in {"chatTTS", "pocket"}:
         service.tts_supported_languages = set()
+    elif tts_selection.name == "phonon":
+        # The preview runtime fixes text normalization at model load. Allow
+        # the configured language, but reject session changes we cannot honor.
+        language = tts_handler.language
+        service.tts_supported_languages = {language} if language != "none" else set()
 
-    return PipelineUnit(
+    for selection, handler in ((stt_selection, stt_handler), (tts_selection, tts_handler)):
+        kind = selection.kind
+        capabilities = backend_language_capabilities(kind, selection.name, selection.config, handler)
+        if not isinstance(getattr(handler, "language_capabilities", None), SpeechLanguageCapabilities):
+            handler.language_capabilities = capabilities
+        declared = getattr(module_kwargs, f"{kind}_supported_languages")
+        automatic = getattr(module_kwargs, f"{kind}_auto_language_supported")
+        if declared is not None:
+            if capabilities.languages is not None and capabilities.languages != frozenset(declared):
+                logger.warning(
+                    "--%s_supported_languages overrides %s coverage %s with %s",
+                    kind,
+                    selection.name,
+                    sorted(capabilities.languages),
+                    declared,
+                )
+            capabilities = replace(capabilities, languages=frozenset(declared))
+        if automatic is not None:
+            if capabilities.supports_auto is not None and capabilities.supports_auto != automatic:
+                logger.warning(
+                    "--%s_auto_language_supported overrides %s auto support %s with %s",
+                    kind,
+                    selection.name,
+                    capabilities.supports_auto,
+                    automatic,
+                )
+            capabilities = replace(capabilities, supports_auto=automatic)
+        setattr(service, f"{kind}_language_capabilities", capabilities)
+        if capabilities.languages is not None:
+            allowed = getattr(service, f"{kind}_supported_languages")
+            known = set(capabilities.languages)
+            # A covered input hint is compatible even when the adapter cannot force
+            # the language. Nonempty decoder limits (including a fixed upstream hint) still apply.
+            if allowed == set() and not capabilities.supports_language_selection:
+                allowed = known
+            setattr(service, f"{kind}_supported_languages", known if allowed is None else allowed & known)
+
+    unit = PipelineUnit(
         index=index,
         service=service,
         cancel_scope=cancel_scope,
@@ -693,8 +783,11 @@ def _build_pipeline_unit(
         output_queue=send_audio_chunks_queue,
         text_output_queue=text_output_queue,
         text_prompt_queue=text_prompt_queue,
+        output_signal=output_signal,
         handlers=handlers,
     )
+    handlers[0].has_pending_playback = unit.has_pending_playback
+    return unit
 
 
 def build_pipeline(
@@ -702,6 +795,7 @@ def build_pipeline(
     stop_event: Event,
     *,
     host: str | None = None,
+    warm_auto_language_detector: bool = True,
 ) -> ThreadManager:
     """Build a pool of pipeline units behind one server."""
     from speech_to_speech.api.openai_realtime.server import RealtimeServer
@@ -728,6 +822,7 @@ def build_pipeline(
         llm_proxy_config=(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
+        warm_auto_language_detector=warm_auto_language_detector,
     )
 
     handlers: list[Any] = []
@@ -755,23 +850,37 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
     tool_response_create = True
     if local_audio.local_audio_tool_module:
         tools, tool_executor, tool_response_create = load_realtime_tool_module(local_audio.local_audio_tool_module)
-    server_manager = build_pipeline(args, stop_event, host="127.0.0.1")
-    client = RealtimeAudioClient(
-        stop_event,
-        RealtimeAudioClientConfig(
-            url=f"ws://127.0.0.1:{args.realtime_server_kwargs.port}/v1/realtime",
-            api_key="local",
-            chunk_size=local_audio.local_audio_chunk_size,
-            playback_buffer_ms=playback_buffer_ms,
-            input_device=local_audio.local_audio_input_device,
-            output_device=local_audio.local_audio_output_device,
-            print_json=local_audio.local_audio_print_json,
-            block_mic_during_playback=local_audio.local_audio_block_mic_during_playback,
-            tools=tools,
-            tool_executor=tool_executor,
-            tool_response_create=tool_response_create,
-        ),
+    # Validate the client config before loading models.
+    client_config = RealtimeAudioClientConfig(
+        url=f"ws://127.0.0.1:{args.realtime_server_kwargs.port}/v1/realtime",
+        api_key="local",
+        chunk_size=local_audio.local_audio_chunk_size,
+        playback_buffer_ms=playback_buffer_ms,
+        input_device=local_audio.local_audio_input_device,
+        output_device=local_audio.local_audio_output_device,
+        print_json=local_audio.local_audio_print_json,
+        verbose=local_audio.verbose,
+        block_mic_during_playback=local_audio.local_audio_block_mic_during_playback,
+        vad_threshold=local_audio.local_audio_vad_threshold,
+        interrupt_response=local_audio.local_audio_interrupt_response,
+        echo_cancellation=local_audio.local_audio_echo_cancellation,
+        tools=tools,
+        tool_executor=tool_executor,
+        tool_response_create=tool_response_create,
     )
+    server_manager = build_pipeline(args, stop_event, host="127.0.0.1", warm_auto_language_detector=False)
+    if args.tts_backend.name == "phonon":
+        from speech_to_speech.TTS.phonon_tts_handler import PhononTTSHandler
+
+        for handler in server_manager.handlers:
+            if isinstance(handler, PhononTTSHandler):
+                voice_choices = list(handler.voices)
+                if "default" in voice_choices:
+                    voice_choices.remove("default")
+                    voice_choices.insert(0, "default")
+                client_config = replace(client_config, voice=handler.voice, voice_choices=voice_choices)
+                break
+    client = RealtimeAudioClient(stop_event, client_config)
     return ThreadManager([*server_manager.handlers, client])
 
 
@@ -779,6 +888,18 @@ def run_pipeline_command(command: Literal["serve", "local"], argv: Sequence[str]
     """Run the server alone or compose it with the loopback audio client."""
 
     args = parse_arguments(argv, command=command)
+
+    from speech_to_speech.pipeline.console import conversation_output
+
+    conversation_only = command == "local" and not (
+        args.local_audio_kwargs.verbose or args.local_audio_kwargs.local_audio_print_json
+    )
+    with conversation_output(conversation_only):
+        _run_parsed_pipeline_command(command, args)
+
+
+def _run_parsed_pipeline_command(command: Literal["serve", "local"], args: ParsedArguments) -> None:
+    """Run a parsed command with its terminal display policy already applied."""
 
     setup_logger(args.module_kwargs.log_level)
     # Set the transcript gate and warn before any conversation is processed, so an operator
@@ -804,9 +925,10 @@ def run_pipeline_command(command: Literal["serve", "local"], argv: Sequence[str]
         args.module_kwargs.enable_live_transcription = False
 
     stop_event = Event()
-    pipeline_manager = (
-        build_local_pipeline(args, stop_event) if command == "local" else build_pipeline(args, stop_event)
-    )
+    with model_startup_output(command == "local" and console.quiet):
+        pipeline_manager = (
+            build_local_pipeline(args, stop_event) if command == "local" else build_pipeline(args, stop_event)
+        )
 
     # Set up graceful shutdown handler
     shutdown_requested = [False]  # Use list for nonlocal mutation
