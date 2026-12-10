@@ -3533,6 +3533,25 @@ class TestDispatchPipelineEvent:
         transcript_done = next(event for event in terminal if isinstance(event, ResponseAudioTranscriptDoneEvent))
         assert transcript_done.transcript == "".join(event.delta for event in deltas) == "Hello there. How are you?"
 
+    @pytest.mark.parametrize("tokens", [
+        ["您", "说的", "金融", "社保", "卡", "，", "掌上", "123", "33", "APP", "。"],
+        ["Hello", " ", "world", "\n", "APP", " 123", "33", "。"],
+    ])
+    def test_bound_speech_frontend_preserves_original_audio_transcript_tokens(self, service, conn_id, tokens):
+        service._state(conn_id).runtime_config.aivoiceagent_speech_frontend = object()
+        service.response._ensure_response(conn_id)
+        events = []
+        for token in tokens:
+            events.extend(service.dispatch_pipeline_event(conn_id, AssistantOutputEvent(text=token)))
+        deltas = [event.delta for event in events if isinstance(event, ResponseAudioTranscriptDeltaEvent)]
+        assert deltas == tokens
+        service.encode_audio_chunk(conn_id, _pcm_bytes(256))
+        terminal = service.finish_response(conn_id)
+        done = next(event for event in terminal if isinstance(event, ResponseAudioTranscriptDoneEvent))
+        response = next(event for event in terminal if isinstance(event, ResponseDoneEvent))
+        assert done.transcript == "".join(tokens)
+        assert response.response.output[0].content[0].transcript == done.transcript
+
     def test_cancelled_audio_transcript_emits_single_terminal_done(self, service, conn_id):
         service.response._ensure_response(conn_id)
         delta = next(

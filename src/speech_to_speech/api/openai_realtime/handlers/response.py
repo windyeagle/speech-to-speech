@@ -600,7 +600,9 @@ class ResponseHandler(RealtimeBaseHandler):
         """Assemble transcript parts using the active output modality's semantics."""
         parts = pending["parts"]
         assert isinstance(parts, list)
-        if wants_audio:
+        # The private speech frontend receives raw LLM token deltas, not
+        # sentence batches. Match the exact concatenation emitted to clients.
+        if wants_audio and not pending.get("verbatim_text", False):
             return " ".join(str(part).strip() for part in parts if str(part).strip())
         return "".join(str(part) for part in parts)
 
@@ -1103,11 +1105,15 @@ class ResponseHandler(RealtimeBaseHandler):
                     output_sequence,
                 )
         wants_audio = response_wants_audio(st.current_response_params)
+        # AIVoiceAgent's bound frontend splits and normalizes only the TTS
+        # path. Its assistant output events carry the original provider deltas.
+        verbatim_text = getattr(st.runtime_config, "aivoiceagent_speech_frontend", None) is not None
+        legacy_audio = wants_audio and not verbatim_text
         meaningful_parts = [
             part
             for part in event.parts
             if isinstance(part, AssistantToolCallPart)
-            or (isinstance(part, AssistantTextPart) and (bool(part.text.strip()) if wants_audio else bool(part.text)))
+            or (isinstance(part, AssistantTextPart) and (bool(part.text.strip()) if legacy_audio else bool(part.text)))
         ]
         if meaningful_parts:
             response_was_missing = st.current_response_id is None
@@ -1123,7 +1129,7 @@ class ResponseHandler(RealtimeBaseHandler):
             self._service._apply_pending_token_usage(conn_id, event.response_key)
         for part in meaningful_parts:
             if isinstance(part, AssistantTextPart):
-                text = part.text.strip() if wants_audio else part.text
+                text = part.text.strip() if legacy_audio else part.text
                 if not text:
                     continue
                 output_idx, item_id = self._output_part_context(conn_id, "text")
@@ -1138,7 +1144,9 @@ class ResponseHandler(RealtimeBaseHandler):
                 if wants_audio:
                     st.pending_assistant_item_id = item_id
                     st.pending_assistant_output_index = output_idx
-                    delta = (" " if parts else "") + text
+                    # Set this also for a message reserved by begin_audio_output.
+                    pending["verbatim_text"] = verbatim_text
+                    delta = text if verbatim_text else (" " if parts else "") + text
                     parts.append(text)
                     events.append(
                         ResponseAudioTranscriptDeltaEvent(
