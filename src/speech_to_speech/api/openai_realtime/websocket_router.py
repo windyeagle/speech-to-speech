@@ -544,6 +544,8 @@ def create_app(
                     pass
 
     app = FastAPI(lifespan=lifespan)
+    from speech_to_speech.api.openai_realtime.speech_preview import mount_speech_preview
+    mount_speech_preview(app)
 
     llm_proxy_usage = mount_llm_proxy(app, llm_proxy_config)
 

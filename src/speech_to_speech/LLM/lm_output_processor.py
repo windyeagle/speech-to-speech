@@ -95,7 +95,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
         binding = getattr(tts_input.runtime_config, "aivoiceagent_speech_frontend", None)
         if self._aivoiceagent_speech_buffer is None and binding is not None:
             from aivoiceagent_speech_frontend.plugin import create_buffer
-            self._aivoiceagent_speech_buffer = create_buffer()
+            self._aivoiceagent_speech_buffer = create_buffer(transcript_for_log)
         if self._aivoiceagent_speech_buffer is None:
             yield tts_input
         else:
