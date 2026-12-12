@@ -43,6 +43,7 @@ from speech_to_speech.pipeline.messages import (
 )
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.transcript_logging import log_exception, transcript_for_log
+from speech_to_speech.pipeline.speech_chunks import SpeechChunkAccumulator
 from speech_to_speech.pipeline.turn_latency import active_turn_latency_tracker, bind_active_turn_latency_tracker
 from speech_to_speech.utils.mlx_lock import MLXLockContext
 from speech_to_speech.utils.utils import resolve_device
@@ -826,11 +827,12 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         finally:
             self.instruct, self.gen_kwargs = previous_instruct, previous_kwargs
 
-    def speech_audition(self, text: str, voice: str, prosody, cancelled: Callable[[], bool]):
+    def speech_audition(self, text: str | tuple[str, ...], voice: str, prosody, cancelled: Callable[[], bool]):
         """Reuse the warmed idle CustomVoice MLX handler. Caller owns a lease.
         Do not emit pipeline events or mutate its session voice after completion.
         """
-        if not self.speech_capabilities()["audition"] or not text.strip() or len(text) > 512:
+        segments = (text.strip(),) if isinstance(text, str) else tuple(part.strip() for part in text if part.strip())
+        if not self.speech_capabilities()["audition"] or not segments or not any(segments) or sum(map(len, segments)) > 512:
             raise ValueError("SPEECH_AUDITION_UNSUPPORTED")
         speakers = {s.lower(): s for s in self._supported_speakers() or []}
         if voice.lower() not in speakers:
@@ -842,31 +844,45 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         language = self._language_for_utterance("zh", "zh")
         buffer = io.BytesIO()
         samples = 0
+        metrics = []
         try:
             with self._speech_generation_parameters(prosody) as applied:
-                stream = self._process_custom_voice(text, language)
-                try:
-                    with wave.open(buffer, "wb") as audio:
-                        audio.setnchannels(1)
-                        audio.setsampwidth(2)
-                        audio.setframerate(PIPELINE_SR)
-                        for chunk in stream:
-                            if cancelled():
-                                raise InterruptedError("SPEECH_AUDITION_CANCELLED")
-                            pcm = chunk if isinstance(chunk, bytes) else np.asarray(chunk, dtype="<i2").tobytes()
-                            samples += len(pcm) // 2
-                            if samples > 40 * PIPELINE_SR:
-                                raise ValueError("SPEECH_AUDITION_AUDIO_LIMIT")
-                            audio.writeframesraw(pcm)
-                finally:
-                    stream.close()
+                with wave.open(buffer, "wb") as audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(PIPELINE_SR)
+                    for index, segment in enumerate(segments, 1):
+                        if cancelled():
+                            raise InterruptedError("SPEECH_AUDITION_CANCELLED")
+                        before, started = samples, perf_counter()
+                        # Same loaded model generation path as process().
+                        stream = self._process_custom_voice(segment, language)
+                        try:
+                            for chunk in stream:
+                                if cancelled():
+                                    raise InterruptedError("SPEECH_AUDITION_CANCELLED")
+                                pcm = chunk if isinstance(chunk, bytes) else np.asarray(chunk, dtype="<i2").tobytes()
+                                samples += len(pcm) // 2
+                                if samples > 40 * PIPELINE_SR:
+                                    raise ValueError("SPEECH_AUDITION_AUDIO_LIMIT")
+                                audio.writeframesraw(pcm)
+                        finally:
+                            stream.close()
+                        duration = (samples - before) / PIPELINE_SR
+                        if duration <= 0:
+                            raise ValueError("SPEECH_AUDITION_EMPTY_SEGMENT")
+                        han = len(re.findall(r"[\u3400-\u9fff]", segment))
+                        metrics.append({"segment_index": index, "han_chars": han, "chars": len(segment),
+                                        "audio_duration_ms": round(duration * 1000),
+                                        "han_chars_per_second": round(han / duration, 2),
+                                        "generation_ms": round((perf_counter() - started) * 1000)})
                 if cancelled():
                     raise InterruptedError("SPEECH_AUDITION_CANCELLED")
                 if not samples:
                     raise ValueError("SPEECH_AUDITION_EMPTY")
                 return buffer.getvalue(), {"speaker": self.speaker, "language": language,
                                            "audio_duration_ms": round(samples / PIPELINE_SR * 1000),
-                                           "applied_parameters": applied}
+                                           "applied_parameters": applied, "segments": metrics}
         finally:
             self.speaker = previous_speaker
 
@@ -883,8 +899,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         verbatim = getattr(current_input, "aivoiceagent_speech_result", None) is not None
         prosody = self._speech_prosody(current_input)
         limit = prosody.max_merge_chars if prosody is not None else (120 if verbatim else None)
-        parts = ([text] if text else []) if verbatim else ([text.strip()] if text and text.strip() else [])
-        length = sum(map(len, parts))
+        accumulator = SpeechChunkAccumulator(text, verbatim=verbatim, limit=limit)
         text_events: list[AssistantOutputEvent] = []
 
         def same_response(item: TTSInput | AssistantOutputEvent) -> bool:
@@ -926,14 +941,9 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     break
                 if verbatim and next_item.runtime_config is not current_input.runtime_config:
                     break
-                candidate = next_item.text if verbatim else next_item.text.strip()
-                added = len(candidate) + (1 if parts and candidate and not verbatim else 0)
-                if limit is not None and length + added > limit:
+                if not accumulator.append_ready(next_item.text):
                     break  # A protected input is never split to satisfy the soft cap.
                 self.queue_in.queue.popleft()
-                if candidate:
-                    parts.append(candidate)
-                    length += added
                 if language_code is None:
                     language_code = next_item.tts_language_code
 
@@ -943,8 +953,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         for event in text_events:
             self.queue_out.put(cast(TTSOut, event))
 
-        combined_text = ("" if verbatim else " ").join(parts).strip()
-        return combined_text, language_code
+        return accumulator.text, language_code
 
     def process(self, tts_input: TTSIn) -> Iterator[TTSOut]:
         speculative_turns = getattr(self, "speculative_turns", None)
@@ -972,7 +981,12 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
 
         coalesced_text, language_code = self._coalesce_pending_tts_input(tts_input)
 
-        text = coalesced_text or "Hello."
+        # Whitespace is legitimate transcript content, not a synthesis prompt.
+        # Preserve EOR/control handling above; warmup has its own text.
+        if not coalesced_text or not coalesced_text.strip():
+            logger.debug("Skipping empty TTS segment")
+            return
+        text = coalesced_text
 
         model_type = self._model_type()
         prosody = self._speech_prosody(tts_input)

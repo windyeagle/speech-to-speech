@@ -58,7 +58,7 @@ class SpeechAudition:
         return bool(self.capabilities and self.capabilities.get("audition") and
                     os.environ.get("AIVOICEAGENT_SPEECH_AUDITION_ENABLED") == "1")
 
-    async def run(self, text: str, voice: str, prosody):
+    async def run(self, text: str | tuple[str, ...], voice: str, prosody):
         # No awaits between check and lease acquisition. Same event loop as
         # websocket/SDP admission. Never use a busy/draining/quarantined unit.
         if not self.enabled:

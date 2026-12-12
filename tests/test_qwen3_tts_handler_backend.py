@@ -1165,3 +1165,14 @@ def test_process_custom_voice_uses_assistant_language_only_when_enabled(
     assert captured["language"] == expected
     assert handler.language == configured_language
     assert not hasattr(handler, "_active_language")
+
+@pytest.mark.parametrize("text", ["", " ", "\n", "\n\t　"])
+def test_empty_live_text_never_synthesizes_hello_and_eor_survives(text, monkeypatch):
+    handler = object.__new__(Qwen3TTSHandler)
+    handler.queue_in = Queue()
+    handler.queue_out = Queue()
+    def fail(*args, **kwargs):
+        raise AssertionError("empty input entered the model")
+    monkeypatch.setattr(handler, "_model_type", fail)
+    assert list(handler.process(TTSInput(text=text, runtime_config=RuntimeConfig()))) == []
+    assert list(handler.process(EndOfResponse())) == [AUDIO_RESPONSE_DONE]

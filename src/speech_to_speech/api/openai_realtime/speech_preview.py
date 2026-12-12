@@ -12,6 +12,8 @@ import re
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from speech_to_speech.pipeline.speech_chunks import simulate_ready_segments
+
 _MAX_BODY = 2 * 1024 * 1024
 
 
@@ -66,7 +68,9 @@ def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
                     return reply(413, "SPEECH_PREVIEW_BODY_LIMIT")
                 raw.extend(chunk)
             body = json.loads(raw)
-            if not isinstance(body, dict) or set(body) not in ({"snapshot", "text", "mode"}, {"snapshot", "text", "mode", "simulate_enabled", "voice"}):
+            required = {"snapshot", "text", "mode"}
+            allowed = required | {"simulate_enabled", "voice", "processing_mode"}
+            if not isinstance(body, dict) or not required <= set(body) <= allowed:
                 return reply(400, "SPEECH_PREVIEW_FIELDS")
         except (ValueError, UnicodeError, RecursionError):
             return reply(400, "SPEECH_PREVIEW_JSON")
@@ -85,6 +89,9 @@ def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
             return reply(503, "SPEECH_TTS_CAPABILITY_UNAVAILABLE")
         provider = audition.capabilities["provider"] if audition is not None else None
         listening = mode.startswith("audition-")
+        processing_mode = body.get("processing_mode", "stream" if listening else mode)
+        if processing_mode not in ("batch", "stream") or not listening and processing_mode != mode:
+            return reply(400, "SPEECH_PREVIEW_PROCESSING_MODE")
         if listening and (audition is None or not audition.enabled):
             return reply(503, "SPEECH_AUDITION_UNAVAILABLE")
         if listening and (not isinstance(body["text"], str) or not 1 <= len(body["text"]) <= 150 or not voice):
@@ -99,7 +106,7 @@ def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
                 # Bypass all TN/phoneme/text-rewrite rules for a true A/B baseline.
                 source = {**source, "enabled": False}
             result = await asyncio.to_thread(preview, source, body["text"],
-                                             "batch" if listening else mode,
+                                             processing_mode,
                                              provider=provider, simulate_enabled=simulate and not original)
             if original:
                 result["enabled"] = body["snapshot"]["enabled"]
@@ -108,10 +115,18 @@ def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
                 result["capabilities"] = {**audition.capabilities, "audition_enabled": audition.enabled}
             if listening:
                 snapshot = Snapshot.parse(body["snapshot"])
-                text = body["text"] if mode == "audition-original" else result["speech_text"]
-                wav, metadata = await audition.run(text, voice, snapshot.prosody)
-                result.update(mode=mode, speech_text=text, audio_wav_base64=base64.b64encode(wav).decode("ascii"),
-                              audio_metadata=metadata)
+                prosody = snapshot.prosody if snapshot.enabled or simulate else None
+                # A/B uses the same normalizer/stream and queue assembly as live.
+                # Simulated timing: first speakable chunk immediately, remainder ready.
+                segments = simulate_ready_segments((item["speech_text"] for item in result["segments"]),
+                                                   prosody.max_merge_chars if prosody else 120,
+                                                   first_immediate=processing_mode == "stream")
+                if not segments or sum(map(len, segments)) > 512:
+                    raise ValueError("SPEECH_AUDITION_TEXT_LIMIT")
+                wav, metadata = await audition.run(segments, voice, prosody)
+                result.update(mode=mode, processing_mode=processing_mode, tts_segments=list(segments),
+                              queue_simulation="first_immediate_then_ready" if processing_mode == "stream" else "batch",
+                              audio_wav_base64=base64.b64encode(wav).decode("ascii"), audio_metadata=metadata)
             return result
 
         def observe(task):
@@ -129,7 +144,9 @@ def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
             return reply(409, "SPEECH_AUDITION_CANCELLED")
         except TimeoutError:
             return reply(503, "SPEECH_AUDITION_TIMEOUT")
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError) as exc:
+            if str(exc) == "SPEECH_SNAPSHOT_WIRE_LIMIT":
+                return reply(413, "SPEECH_SNAPSHOT_WIRE_LIMIT")
             return reply(400, "SPEECH_PREVIEW_INVALID")
         except Exception as exc:
             from speech_to_speech.api.openai_realtime.speech_audition import AuditionBusy

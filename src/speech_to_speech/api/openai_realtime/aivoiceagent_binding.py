@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import os
 from urllib.parse import urlsplit
 
 import httpx
 
 TOKEN_QUERY_KEY = "aivoiceagent_token"
+MAX_LIVE_VERIFY_BYTES = 2 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 def java_base_url() -> str | None:
@@ -86,25 +89,46 @@ async def verify_live_binding(token: str | None, client: httpx.AsyncClient | Non
     token = normalize_token(token)
     endpoint = java_base_url()
     if not endpoint or not token:
+        logger.warning("speech.frontend.binding_rejected code=LIVE_VERIFY_TOKEN_OR_ENDPOINT_INVALID")
         return False, None
 
     async def request_with(http: httpx.AsyncClient) -> tuple[bool, object | None]:
         try:
-            response = await http.post(
-                endpoint + "/api/v1/internal/live/verify",
-                headers={"Authorization": "Bearer " + token},
-            )
-            if response.status_code != 200 or len(response.content) > 2 * 1024 * 1024:
-                return False, None
-            document = response.json()
+            # Bound decompressed bytes while reading, not after buffering an
+            # entire potentially oversized HTTP response.
+            async with http.stream("POST", endpoint + "/api/v1/internal/live/verify",
+                                   headers={"Authorization": "Bearer " + token}) as response:
+                if response.status_code != 200:
+                    logger.warning("speech.frontend.binding_rejected code=LIVE_VERIFY_HTTP_STATUS status=%s", response.status_code)
+                    return False, None
+                payload = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(payload) + len(chunk) > MAX_LIVE_VERIFY_BYTES:
+                        logger.warning("speech.frontend.binding_rejected code=LIVE_VERIFY_BODY_LIMIT limit=%s", MAX_LIVE_VERIFY_BYTES)
+                        return False, None
+                    payload.extend(chunk)
+            document = json.loads(payload)
             if not isinstance(document, dict):
-                return False, None
+                raise ValueError("LIVE_VERIFY_INVALID_JSON")
+        except httpx.RequestError:
+            logger.warning("speech.frontend.binding_rejected code=LIVE_VERIFY_REQUEST_FAILED")
+            return False, None
+        except (ValueError, UnicodeError, RecursionError):
+            logger.warning("speech.frontend.binding_rejected code=LIVE_VERIFY_INVALID_JSON")
+            return False, None
+        try:
             from aivoiceagent_speech_frontend.plugin import bind_live
+        except ImportError:
+            logger.warning("speech.frontend.binding_rejected code=SPEECH_FRONTEND_PLUGIN_MISSING")
+            return False, None
+        try:
             kwargs = {"provider": provider} if provider is not None else {}
             frontend = await asyncio.to_thread(bind_live, document, **kwargs)
             return True, frontend
-        except (httpx.RequestError, ValueError, ImportError, TypeError):
-            logging.getLogger(__name__).warning("speech.frontend.binding_rejected code=SPEECH_FRONTEND_BINDING_FAILED")
+        except (ValueError, ImportError, TypeError, RuntimeError) as exc:
+            # Only emit fixed codes, never raw dictionary contents or bearer token.
+            code = "SPEECH_SNAPSHOT_WIRE_LIMIT" if str(exc) == "SPEECH_SNAPSHOT_WIRE_LIMIT" else "SPEECH_FRONTEND_SNAPSHOT_REJECTED"
+            logger.warning("speech.frontend.binding_rejected code=%s", code)
             return False, None
 
     if client is not None:

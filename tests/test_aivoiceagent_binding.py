@@ -66,3 +66,19 @@ def test_handshake_validation_is_scoped(monkeypatch):
 
     asyncio.run(check())
     assert len(calls) == 2
+
+def test_verify_binding_body_limit_has_distinct_reason(monkeypatch, caplog):
+    from speech_to_speech.api.openai_realtime.aivoiceagent_binding import verify_live_binding, MAX_LIVE_VERIFY_BYTES
+    monkeypatch.setenv("AIVOICEAGENT_JAVA_BASE_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "1")
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, content=b"x" * (MAX_LIVE_VERIFY_BYTES + 1)))) as http:
+            assert await verify_live_binding(TOKEN, client=http) == (False, None)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda request: httpx.Response(401))) as http:
+            assert await verify_live_binding(TOKEN, client=http) == (False, None)
+    asyncio.run(run())
+    assert "LIVE_VERIFY_BODY_LIMIT" in caplog.text
+    assert "LIVE_VERIFY_HTTP_STATUS" in caplog.text
+    assert TOKEN not in caplog.text
