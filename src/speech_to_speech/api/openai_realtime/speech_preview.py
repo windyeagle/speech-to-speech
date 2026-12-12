@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import ipaddress
 import json
@@ -14,7 +15,7 @@ from fastapi.responses import JSONResponse
 _MAX_BODY = 2 * 1024 * 1024
 
 
-def mount_speech_preview(app: FastAPI) -> None:
+def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
     # One worker at a time, including after a caller disconnects. Shield the
     # background normalization so cancellation cannot release the permit early.
     active: asyncio.Task | None = None
@@ -48,7 +49,7 @@ def mount_speech_preview(app: FastAPI) -> None:
                     return reply(413, "SPEECH_PREVIEW_BODY_LIMIT")
                 raw.extend(chunk)
             body = json.loads(raw)
-            if not isinstance(body, dict) or set(body) != {"snapshot", "text", "mode"}:
+            if not isinstance(body, dict) or set(body) not in ({"snapshot", "text", "mode"}, {"snapshot", "text", "mode", "simulate_enabled", "voice"}):
                 return reply(400, "SPEECH_PREVIEW_FIELDS")
         except (ValueError, UnicodeError, RecursionError):
             return reply(400, "SPEECH_PREVIEW_JSON")
@@ -56,22 +57,57 @@ def mount_speech_preview(app: FastAPI) -> None:
         if active is not None and not active.done():
             return reply(429, "SPEECH_PREVIEW_BUSY")
 
-        def run():
+        mode = body["mode"]
+        simulate = body.get("simulate_enabled", False)
+        voice = body.get("voice", "")
+        if type(simulate) is not bool or not isinstance(voice, str) or len(voice) > 80:
+            return reply(400, "SPEECH_PREVIEW_FIELDS")
+        if mode not in ("batch", "stream", "audition-original", "audition-processed"):
+            return reply(400, "SPEECH_PREVIEW_MODE")
+        if audition is not None and not audition.capabilities:
+            return reply(503, "SPEECH_TTS_CAPABILITY_UNAVAILABLE")
+        provider = audition.capabilities["provider"] if audition is not None else None
+        listening = mode.startswith("audition-")
+        if listening and (audition is None or not audition.enabled):
+            return reply(503, "SPEECH_AUDITION_UNAVAILABLE")
+        if listening and (not isinstance(body["text"], str) or not 1 <= len(body["text"]) <= 150 or not voice):
+            return reply(400, "SPEECH_AUDITION_TEXT_OR_VOICE")
+
+        async def run():
             from aivoiceagent_speech_frontend.preview import preview
-            return preview(body["snapshot"], body["text"], body["mode"])
+            from aivoiceagent_speech_frontend.config import Snapshot
+            result = await asyncio.to_thread(preview, body["snapshot"], body["text"],
+                                             "batch" if listening else mode,
+                                             provider=provider, simulate_enabled=simulate)
+            if audition is not None:
+                result["capabilities"] = {**audition.capabilities, "audition_enabled": audition.enabled}
+            if listening:
+                snapshot = Snapshot.parse(body["snapshot"])
+                text = body["text"] if mode == "audition-original" else result["speech_text"]
+                wav, metadata = await audition.run(text, voice, snapshot.prosody)
+                result.update(mode=mode, speech_text=text, audio_wav_base64=base64.b64encode(wav).decode("ascii"),
+                              audio_metadata=metadata)
+            return result
 
         def observe(task):
             if not task.cancelled():
                 task.exception()
 
-        active = asyncio.create_task(asyncio.to_thread(run))
+        active = asyncio.create_task(run())
         active.add_done_callback(observe)
         try:
             result = await asyncio.shield(active)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except ImportError:
             return reply(503, "SPEECH_PREVIEW_PLUGIN_MISSING")
+        except InterruptedError:
+            return reply(409, "SPEECH_AUDITION_CANCELLED")
+        except TimeoutError:
+            return reply(503, "SPEECH_AUDITION_TIMEOUT")
         except (ValueError, TypeError, KeyError):
             return reply(400, "SPEECH_PREVIEW_INVALID")
-        except Exception:
+        except Exception as exc:
+            from speech_to_speech.api.openai_realtime.speech_audition import AuditionBusy
+            if isinstance(exc, AuditionBusy):
+                return reply(429, "SPEECH_AUDITION_BUSY")
             return reply(503, "SPEECH_PREVIEW_FAILED")

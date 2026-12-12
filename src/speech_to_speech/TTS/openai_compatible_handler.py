@@ -364,6 +364,13 @@ class _StreamingByteReader(io.RawIOBase):
 class OpenAICompatibleTTSHandler(BaseHandler[TTSIn, TTSOut]):
     """Client handler for POST /v1/audio/speech with cancellable audio streaming."""
 
+    def speech_capabilities(self) -> dict[str, Any]:
+        # HTTP compatibility alone proves no native pronunciation/prosody feature.
+        return {"provider": "OPENAI_COMPATIBLE", "model_id": str(self.model), "backend": "http",
+                "native_phoneme": False, "text_rewrite": True, "style_instruction": False,
+                "sampling_parameters": [], "speed_control": False, "streaming": True,
+                "cancellation": True, "audition": False, "speakers": []}
+
     def setup(
         self,
         should_listen: Event,

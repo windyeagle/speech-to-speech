@@ -8,6 +8,10 @@ Qwen3 TTS Handler
 from __future__ import annotations
 
 import logging
+import inspect
+import io
+import wave
+from contextlib import contextmanager
 import math
 import re
 import tempfile
@@ -38,7 +42,7 @@ from speech_to_speech.pipeline.messages import (
     TTSInput,
 )
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
-from speech_to_speech.pipeline.transcript_logging import log_exception
+from speech_to_speech.pipeline.transcript_logging import log_exception, transcript_for_log
 from speech_to_speech.pipeline.turn_latency import active_turn_latency_tracker, bind_active_turn_latency_tracker
 from speech_to_speech.utils.mlx_lock import MLXLockContext
 from speech_to_speech.utils.utils import resolve_device
@@ -774,6 +778,98 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
             f"Qwen3-TTS generated {audio_duration:.2f}s audio in {generation_time:.2f}s (RTF: {rtf:.2f}, {label})"
         )
 
+    def speech_capabilities(self) -> dict[str, Any]:
+        config = getattr(self.model, "config", None)
+        size = str(getattr(config, "tts_model_size", "") or "")
+        if not size:
+            name = str(self.model_name).lower()
+            size = "1b7" if "1.7b" in name else "0b6" if "0.6b" in name else "unknown"
+        model_type = self._model_type()
+        # 0.6B officially does not support instruction control. Do not infer
+        # capability just from the model accepting a keyword argument.
+        custom_mlx = self.backend == "mlx" and model_type == "custom_voice" and not self._has_voice_clone_reference()
+        params = set()
+        if custom_mlx:
+            try:
+                params = set(inspect.signature(self.model.generate_custom_voice).parameters)
+            except (TypeError, ValueError):
+                pass
+        return {"provider": "QWEN3_TTS", "model_id": str(self.model_name), "backend": self.backend,
+                "model_type": model_type, "model_size": size, "native_phoneme": False, "text_rewrite": True,
+                "style_instruction": custom_mlx and size in ("1b7", "1.7B", "1.7b") and "instruct" in params,
+                "sampling_parameters": sorted(params & {"temperature", "top_p", "top_k"}),
+                "speed_control": False, "streaming": True, "cancellation": True,
+                "audition": custom_mlx and bool(self._supported_speakers()),
+                "speakers": self._supported_speakers() or []}
+
+    @staticmethod
+    def _speech_prosody(tts_input):
+        binding = getattr(getattr(tts_input, "runtime_config", None), "aivoiceagent_speech_frontend", None)
+        return getattr(getattr(getattr(binding, "normalizer", None), "snapshot", None), "prosody", None)
+
+    @contextmanager
+    def _speech_generation_parameters(self, prosody):
+        """Apply only parameters verified by the actual model, never global defaults.
+        A handler is exclusively owned by a Live or an audition lease.
+        """
+        if prosody is None or prosody.mode != "FIXED":
+            yield {}
+            return
+        capabilities = self.speech_capabilities()
+        previous_instruct, previous_kwargs = self.instruct, self.gen_kwargs
+        settings = {name: getattr(prosody, name) for name in capabilities["sampling_parameters"]}
+        self.gen_kwargs = {**previous_kwargs, **settings}
+        if capabilities["style_instruction"] and prosody.style_instruction:
+            self.instruct = prosody.style_instruction
+        try:
+            yield {**settings, "style_instruction_applied": bool(capabilities["style_instruction"] and prosody.style_instruction)}
+        finally:
+            self.instruct, self.gen_kwargs = previous_instruct, previous_kwargs
+
+    def speech_audition(self, text: str, voice: str, prosody, cancelled: Callable[[], bool]):
+        """Reuse the warmed idle CustomVoice MLX handler. Caller owns a lease.
+        Do not emit pipeline events or mutate its session voice after completion.
+        """
+        if not self.speech_capabilities()["audition"] or not text.strip() or len(text) > 512:
+            raise ValueError("SPEECH_AUDITION_UNSUPPORTED")
+        speakers = {s.lower(): s for s in self._supported_speakers() or []}
+        if voice.lower() not in speakers:
+            raise ValueError("SPEECH_AUDITION_VOICE_UNSUPPORTED")
+        if cancelled():
+            raise InterruptedError("SPEECH_AUDITION_CANCELLED")
+        previous_speaker = self.speaker
+        self.speaker = speakers[voice.lower()]
+        language = self._language_for_utterance("zh", "zh")
+        buffer = io.BytesIO()
+        samples = 0
+        try:
+            with self._speech_generation_parameters(prosody) as applied:
+                stream = self._process_custom_voice(text, language)
+                try:
+                    with wave.open(buffer, "wb") as audio:
+                        audio.setnchannels(1)
+                        audio.setsampwidth(2)
+                        audio.setframerate(PIPELINE_SR)
+                        for chunk in stream:
+                            if cancelled():
+                                raise InterruptedError("SPEECH_AUDITION_CANCELLED")
+                            pcm = chunk if isinstance(chunk, bytes) else np.asarray(chunk, dtype="<i2").tobytes()
+                            samples += len(pcm) // 2
+                            if samples > 40 * PIPELINE_SR:
+                                raise ValueError("SPEECH_AUDITION_AUDIO_LIMIT")
+                            audio.writeframesraw(pcm)
+                finally:
+                    stream.close()
+                if cancelled():
+                    raise InterruptedError("SPEECH_AUDITION_CANCELLED")
+                if not samples:
+                    raise ValueError("SPEECH_AUDITION_EMPTY")
+                return buffer.getvalue(), {"speaker": self.speaker, "language": language,
+                                           "audio_duration_ms": round(samples / PIPELINE_SR * 1000),
+                                           "applied_parameters": applied}
+        finally:
+            self.speaker = previous_speaker
+
     def _coalesce_pending_tts_input(self, current_input: TTSInput) -> tuple[str, Optional[str]]:
         """Combine already-queued text chunks before the next TTS synthesis call."""
         if not hasattr(self.queue_in, "mutex") or not hasattr(self.queue_in, "queue"):
@@ -782,7 +878,13 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         text = current_input.text
         language_code = current_input.tts_language_code
 
-        parts = [text.strip()] if text and text.strip() else []
+        # The speech frontend emits contiguous normalized slices, not
+        # independent sentences. Keep their actual whitespace and punctuation.
+        verbatim = getattr(current_input, "aivoiceagent_speech_result", None) is not None
+        prosody = self._speech_prosody(current_input)
+        limit = prosody.max_merge_chars if prosody is not None else (120 if verbatim else None)
+        parts = ([text] if text else []) if verbatim else ([text.strip()] if text and text.strip() else [])
+        length = sum(map(len, parts))
         text_events: list[AssistantOutputEvent] = []
 
         def same_response(item: TTSInput | AssistantOutputEvent) -> bool:
@@ -820,9 +922,18 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                 ):
                     break
 
+                if verbatim != (getattr(next_item, "aivoiceagent_speech_result", None) is not None):
+                    break
+                if verbatim and next_item.runtime_config is not current_input.runtime_config:
+                    break
+                candidate = next_item.text if verbatim else next_item.text.strip()
+                added = len(candidate) + (1 if parts and candidate and not verbatim else 0)
+                if limit is not None and length + added > limit:
+                    break  # A protected input is never split to satisfy the soft cap.
                 self.queue_in.queue.popleft()
-                if next_item.text.strip():
-                    parts.append(next_item.text.strip())
+                if candidate:
+                    parts.append(candidate)
+                    length += added
                 if language_code is None:
                     language_code = next_item.tts_language_code
 
@@ -832,7 +943,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         for event in text_events:
             self.queue_out.put(cast(TTSOut, event))
 
-        combined_text = " ".join(parts).strip()
+        combined_text = ("" if verbatim else " ").join(parts).strip()
         return combined_text, language_code
 
     def process(self, tts_input: TTSIn) -> Iterator[TTSOut]:
@@ -864,17 +975,34 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         text = coalesced_text or "Hello."
 
         model_type = self._model_type()
-        self._apply_session_voice_override(model_type, runtime_config, response)
+        prosody = self._speech_prosody(tts_input)
+        identity = (tts_input.response_key, tts_input.turn_id, tts_input.turn_revision, tts_input.cancel_generation)
+        fixed = prosody is not None and prosody.mode == "FIXED"
+        profile = getattr(self, "_speech_fixed_profile", None)
+        if fixed and profile is not None and profile[0] == identity:
+            request_language = profile[1]
+            self._speech_segment_index = getattr(self, "_speech_segment_index", 0) + 1
+        else:
+            self._apply_session_voice_override(model_type, runtime_config, response)
+            request_language = self._language_for_utterance(language_code, tts_input.selected_language)
+            self._speech_fixed_profile = (identity, request_language) if fixed else None
+            if getattr(self, "_speech_last_identity", None) == identity:
+                self._speech_segment_index = getattr(self, "_speech_segment_index", 0) + 1
+            else:
+                self._speech_segment_index = 1
+            self._speech_last_identity = identity
 
-        request_language = self._language_for_utterance(language_code, tts_input.selected_language)
-
-        console.print(f"[green]ASSISTANT: {text}")
+        console.print(f"[green]ASSISTANT: {transcript_for_log(text)}")
 
         logger.info("Qwen3-TTS language=%s (input_code=%s)", request_language, language_code)
         store = getattr(self, "turn_latency_store", None)
         tracker = store.get_response(tts_input.response_key) if store else None
+        samples = 0
+        started = perf_counter()
+        applied = {}
+        status = "failed"
         try:
-            with bind_active_turn_latency_tracker(tracker):
+            with bind_active_turn_latency_tracker(tracker), self._speech_generation_parameters(prosody) as applied:
                 if self._has_voice_clone_reference():
                     audio_iter = self._process_voice_clone(text, request_language)
                 elif model_type == "custom_voice":
@@ -891,9 +1019,21 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     if first_audio:
                         self._log_first_audio_latency(tts_input)
                         first_audio = False
+                    samples += len(audio_chunk) // 2 if isinstance(audio_chunk, bytes) else int(audio_chunk.size)
                     yield audio_chunk
+                status = "completed"
         except Exception as exc:
             log_exception(logger, "Error during Qwen3-TTS generation", exc)
+        finally:
+            scope = getattr(self, "cancel_scope", None)
+            if scope is not None and tts_input.cancel_generation is not None and scope.is_stale(tts_input.cancel_generation):
+                status = "cancelled"
+            han = len(re.findall(r"[\u3400-\u9fff]", text))
+            duration = samples / PIPELINE_SR
+            logger.info("speech.tts.segment turn_id=%s segment_index=%s provider=QWEN3_TTS speaker=%s language=%s chars=%s han_chars=%s audio_duration_ms=%.1f han_chars_per_second=%.2f generation_ms=%.1f applied_parameters=%s status=%s",
+                        tts_input.turn_id, self._speech_segment_index, getattr(self, "speaker", None), request_language,
+                        len(text), han, duration * 1000, han / duration if duration else 0,
+                        (perf_counter() - started) * 1000, applied, status)
 
     def _log_first_audio_latency(self, tts_input: TTSInput) -> None:
         if tts_input.speech_stopped_at_s is None:
@@ -933,13 +1073,16 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         with MLXLockContext(handler_name="Qwen3TTS", timeout=10.0) as acquired:
             if not acquired:
                 raise TimeoutError("Timed out waiting for MLX lock")
-            yield from self._stream(
-                generation_fn(
-                    **self._mlx_stream_kwargs(max_tokens=max_tokens),
-                    **generation_kwargs,
-                ),
-                label=label,
+            generated = generation_fn(
+                **self._mlx_stream_kwargs(max_tokens=max_tokens),
+                **generation_kwargs,
             )
+            try:
+                yield from self._stream(generated, label=label)
+            finally:
+                close = getattr(generated, "close", None)
+                if callable(close):
+                    close()
 
     def _process_voice_clone(self, text: str, language: str | None = None) -> Iterator[bytes | np.ndarray]:
         language = language or self.language
@@ -1040,6 +1183,9 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
         )
 
     def on_session_end(self) -> None:
+        self._speech_fixed_profile = None
+        self._speech_last_identity = None
+        self._speech_segment_index = 0
         self.speaker = self._initial_speaker
         self.ref_audio = self._initial_ref_audio
         self.ref_spk = self._initial_ref_spk

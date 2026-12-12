@@ -528,6 +528,8 @@ def create_app(
         # to the websocket currently attached via unit.session.
         send_tasks = [asyncio.create_task(_send_loop_for(unit)) for unit in pool]
         yield
+        audition.cancel_for_live()
+        await audition.wait_for_release(2.0)
         for task in send_tasks:
             task.cancel()
         for task in send_tasks:
@@ -545,21 +547,35 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
     from speech_to_speech.api.openai_realtime.speech_preview import mount_speech_preview
-    mount_speech_preview(app)
+    from speech_to_speech.api.openai_realtime.speech_audition import SpeechAudition
+    audition = SpeechAudition(pool)
+    capabilities = audition.capabilities
+    if capabilities:
+        logger.info("speech.tts.capabilities %s", capabilities)
+    mount_speech_preview(app, audition=audition)
 
     llm_proxy_usage = mount_llm_proxy(app, llm_proxy_config)
 
-    def _claim_unit(transport: SessionTransport | None) -> PipelineUnit | None:
+    async def _claim_unit(transport: SessionTransport | None) -> PipelineUnit | None:
         """Atomically (between asyncio yield points) reserve the first idle unit.
 
         Creates a placeholder SessionState that the caller fills in with the
         session_id after RealtimeService.register(). The WebRTC route claims
         with transport=None and attaches the session object once constructed.
         """
+        # Signal cancellation before accepting any Live. A reserved handler
+        # remains unavailable until the generator actually releases resources.
+        audition.cancel_for_live()
         for unit in pool:
-            if unit.session is None:
+            if unit.session is None and not audition.reserved(unit):
                 unit.session = SessionState(transport=transport)
                 return unit
+        if audition.active:
+            await audition.wait_for_release(1.0)
+            for unit in pool:
+                if unit.session is None and not audition.reserved(unit):
+                    unit.session = SessionState(transport=transport)
+                    return unit
         return None
 
     @app.websocket("/v1/realtime")
@@ -568,9 +584,11 @@ def create_app(
         speech_frontend = None
         if aivoiceagent_enabled():
             live_token = ws.query_params.get(TOKEN_QUERY_KEY) or bearer_from_header(ws.headers.get("authorization"))
-            if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1":
-                verified, speech_frontend = await verify_live_binding(live_token)
+            if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1" and capabilities:
+                verified, speech_frontend = await verify_live_binding(live_token, provider=capabilities["provider"])
             else:
+                if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1":
+                    logger.warning("speech.frontend.bound enabled=false reason=UNSUPPORTED_TTS_HANDLER")
                 verified = await verify_live_token(live_token)
             if not verified:
                 await ws.close(code=1008, reason="Invalid or expired Live credential")
@@ -581,7 +599,7 @@ def create_app(
         await ws.accept(subprotocol="realtime" if "realtime" in offered_subprotocols else None)
 
         transport = WebSocketTransport(ws)
-        unit = _claim_unit(transport)
+        unit = await _claim_unit(transport)
         if unit is None:
             logger.warning(f"Rejected connection: all {len(pool)} pipeline slots in use")
             # Stateless error event — rejection is not chargeable to any unit's usage metrics.
@@ -714,9 +732,11 @@ def create_app(
             live_token = request.query_params.get(TOKEN_QUERY_KEY) or bearer_from_header(
                 request.headers.get("authorization")
             )
-            if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1":
-                verified, speech_frontend = await verify_live_binding(live_token)
+            if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1" and capabilities:
+                verified, speech_frontend = await verify_live_binding(live_token, provider=capabilities["provider"])
             else:
+                if os.environ.get("AIVOICEAGENT_SPEECH_FRONTEND_ENABLED", "") == "1":
+                    logger.warning("speech.frontend.bound enabled=false reason=UNSUPPORTED_TTS_HANDLER")
                 verified = await verify_live_token(live_token)
             if not verified:
                 return Response(
@@ -741,7 +761,7 @@ def create_app(
 
         # Claim with a placeholder transport; the send loop tolerates a
         # transport-less snapshot until the session object below is attached.
-        unit = _claim_unit(None)
+        unit = await _claim_unit(None)
         if unit is None:
             logger.warning(f"Rejected WebRTC offer: all {len(pool)} pipeline slots in use")
             return Response(

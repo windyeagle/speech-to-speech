@@ -75,7 +75,7 @@ async def verify_live_token(token: str | None, client: httpx.AsyncClient | None 
         return await request_with(http)
 
 
-async def verify_live_binding(token: str | None, client: httpx.AsyncClient | None = None) -> tuple[bool, object | None]:
+async def verify_live_binding(token: str | None, client: httpx.AsyncClient | None = None, *, provider: str | None = None) -> tuple[bool, object | None]:
     """Validate once, then bind only the server-returned immutable dictionary.
 
     Explicitly opt in after applying the private AIVoiceAgent frontend package.
@@ -100,7 +100,7 @@ async def verify_live_binding(token: str | None, client: httpx.AsyncClient | Non
             if not isinstance(document, dict):
                 return False, None
             from aivoiceagent_speech_frontend.plugin import bind_live
-            frontend = await asyncio.to_thread(bind_live, document)
+            frontend = await asyncio.to_thread(bind_live, document, provider=provider)
             return True, frontend
         except (httpx.RequestError, ValueError, ImportError):
             logging.getLogger(__name__).warning("speech.frontend.binding_rejected code=SPEECH_FRONTEND_BINDING_FAILED")
