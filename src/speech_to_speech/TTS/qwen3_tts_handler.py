@@ -1019,7 +1019,7 @@ class Qwen3TTSHandler(BaseHandler[TTSIn, TTSOut]):
                     if first_audio:
                         self._log_first_audio_latency(tts_input)
                         first_audio = False
-                    samples += len(audio_chunk) // 2 if isinstance(audio_chunk, bytes) else int(audio_chunk.size)
+                    samples += len(audio_chunk) // 2 if isinstance(audio_chunk, bytes) else int(np.asarray(audio_chunk).size)
                     yield audio_chunk
                 status = "completed"
         except Exception as exc:

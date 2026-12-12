@@ -15,29 +15,46 @@ from fastapi.responses import JSONResponse
 _MAX_BODY = 2 * 1024 * 1024
 
 
+def reply(status: int, code: str):
+    return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store"})
+
+def _authorize(request: Request):
+    expected = os.environ.get("AIVOICEAGENT_SPEECH_PREVIEW_TOKEN", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", expected):
+        return reply(503, "SPEECH_PREVIEW_NOT_CONFIGURED")
+    try:
+        address = ipaddress.ip_address(request.client.host if request.client else "")
+        loopback = address.is_loopback or bool(getattr(address, "ipv4_mapped", None) and address.ipv4_mapped.is_loopback)
+    except ValueError:
+        loopback = False
+    authorization = request.headers.get("authorization", "")
+    if not loopback or not hmac.compare_digest(authorization.encode("utf-8"), ("Bearer " + expected).encode("ascii")):
+        return reply(401, "SPEECH_PREVIEW_UNAUTHORIZED")
+    return None
+
+
 def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
     # One worker at a time, including after a caller disconnects. Shield the
     # background normalization so cancellation cannot release the permit early.
     active: asyncio.Task | None = None
 
+    @app.get("/v1/internal/speech-frontend/capabilities")
+    async def capabilities_endpoint(request: Request):
+        rejection = _authorize(request)
+        if rejection is not None:
+            return rejection
+        if audition is None or not audition.capabilities:
+            return reply(503, "SPEECH_TTS_CAPABILITY_UNAVAILABLE")
+        return JSONResponse({**audition.capabilities, "audition_enabled": audition.enabled},
+                            headers={"Cache-Control": "no-store"})
+
     @app.post("/v1/internal/speech-frontend/preview")
     async def preview_endpoint(request: Request):
         nonlocal active
 
-        def reply(status: int, code: str):
-            return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store"})
-
-        expected = os.environ.get("AIVOICEAGENT_SPEECH_PREVIEW_TOKEN", "")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", expected):
-            return reply(503, "SPEECH_PREVIEW_NOT_CONFIGURED")
-        try:
-            address = ipaddress.ip_address(request.client.host if request.client else "")
-            loopback = address.is_loopback or bool(getattr(address, "ipv4_mapped", None) and address.ipv4_mapped.is_loopback)
-        except ValueError:
-            loopback = False
-        authorization = request.headers.get("authorization", "")
-        if not loopback or not hmac.compare_digest(authorization.encode("utf-8"), ("Bearer " + expected).encode("ascii")):
-            return reply(401, "SPEECH_PREVIEW_UNAUTHORIZED")
+        rejection = _authorize(request)
+        if rejection is not None:
+            return rejection
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             return reply(415, "SPEECH_PREVIEW_CONTENT_TYPE")
         if active is not None and not active.done():
@@ -76,9 +93,17 @@ def mount_speech_preview(app: FastAPI, *, audition=None) -> None:
         async def run():
             from aivoiceagent_speech_frontend.preview import preview
             from aivoiceagent_speech_frontend.config import Snapshot
-            result = await asyncio.to_thread(preview, body["snapshot"], body["text"],
+            source = body["snapshot"]
+            original = mode == "audition-original"
+            if original:
+                # Bypass all TN/phoneme/text-rewrite rules for a true A/B baseline.
+                source = {**source, "enabled": False}
+            result = await asyncio.to_thread(preview, source, body["text"],
                                              "batch" if listening else mode,
-                                             provider=provider, simulate_enabled=simulate)
+                                             provider=provider, simulate_enabled=simulate and not original)
+            if original:
+                result["enabled"] = body["snapshot"]["enabled"]
+                result["normalization_bypassed"] = True
             if audition is not None:
                 result["capabilities"] = {**audition.capabilities, "audition_enabled": audition.enabled}
             if listening:

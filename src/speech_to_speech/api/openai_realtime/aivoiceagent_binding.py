@@ -100,9 +100,10 @@ async def verify_live_binding(token: str | None, client: httpx.AsyncClient | Non
             if not isinstance(document, dict):
                 return False, None
             from aivoiceagent_speech_frontend.plugin import bind_live
-            frontend = await asyncio.to_thread(bind_live, document, provider=provider)
+            kwargs = {"provider": provider} if provider is not None else {}
+            frontend = await asyncio.to_thread(bind_live, document, **kwargs)
             return True, frontend
-        except (httpx.RequestError, ValueError, ImportError):
+        except (httpx.RequestError, ValueError, ImportError, TypeError):
             logging.getLogger(__name__).warning("speech.frontend.binding_rejected code=SPEECH_FRONTEND_BINDING_FAILED")
             return False, None
 

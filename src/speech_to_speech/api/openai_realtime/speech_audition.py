@@ -27,7 +27,12 @@ class SpeechAudition:
                 return
             handlers.append(matches[0])
         self._handlers = handlers
-        caps = [h.speech_capabilities() for h in handlers]
+        try:
+            caps = [h.speech_capabilities() for h in handlers]
+        except Exception:
+            # Unknown/uninitialized Handler: do not infer a capability or
+            # prevent the rest of the realtime service from starting.
+            caps = []
         self.capabilities = caps[0] if caps and all(c == caps[0] for c in caps) else None
 
     @property
@@ -45,7 +50,7 @@ class SpeechAudition:
         if self.active:
             try:
                 await asyncio.wait_for(asyncio.shield(self._active), timeout)
-            except (TimeoutError, Exception):
+            except Exception:
                 pass
 
     @property
@@ -69,18 +74,19 @@ class SpeechAudition:
             return cancellation.is_set() or monotonic() >= deadline
         def work():
             return handler.speech_audition(text, voice, prosody, cancelled)
-        self._active = asyncio.create_task(asyncio.to_thread(work))
+        task = asyncio.create_task(asyncio.to_thread(work))
+        self._active = task
         def observe(task):
             if not task.cancelled():
                 task.exception()
-        self._active.add_done_callback(observe)
+        task.add_done_callback(observe)
         try:
-            return await asyncio.wait_for(asyncio.shield(self._active), 45)
+            return await asyncio.wait_for(asyncio.shield(task), 45)
         except (TimeoutError, asyncio.CancelledError):
             cancellation.set()
             raise
         finally:
             # Shielded worker retains its lease even after client disconnect.
             # Only a completed worker makes reserved() false.
-            if self._active.done():
+            if self._active is task and task.done():
                 self._unit = None
